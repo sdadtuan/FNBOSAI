@@ -93,10 +93,11 @@ export function computeLinePay(opts: {
   year?: number;
   month?: number;
   standardHours?: number;
+  standardHoursPerDay?: number;
 }) {
   const year = opts.year ?? 2026;
   const month = opts.month ?? 1;
-  const standardHours = opts.standardHours ?? expectedStandardHoursInMonth(year, month);
+  const standardHours = opts.standardHours ?? expectedStandardHoursInMonth(year, month, opts.standardHoursPerDay);
   let basePay = 0;
   if (opts.payType === 'HOURLY') basePay = Math.round(opts.workHours * opts.hourlyRate);
   else if (opts.payType === 'SHIFT') basePay = Math.round(opts.shiftCount * opts.shiftRate);
@@ -106,7 +107,9 @@ export function computeLinePay(opts: {
   }
   let hourly = opts.hourlyRate;
   if (opts.payType === 'MONTHLY') {
-    hourly = hourlyRateVnd(opts.monthlyRate, year, month);
+    hourly = opts.standardHours && opts.standardHours > 0
+      ? opts.monthlyRate / opts.standardHours
+      : hourlyRateVnd(opts.monthlyRate, year, month, opts.standardHoursPerDay);
   } else if (!hourly) {
     hourly = opts.shiftCount ? opts.shiftRate / DEFAULT_STANDARD_HOURS_PER_DAY : 0;
   }

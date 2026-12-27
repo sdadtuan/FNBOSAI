@@ -28,6 +28,7 @@ const NAV = [
   { href: '/admin/finance/transfers', label: 'Chuyển kho', c1: '#0EA5E9', c2: '#22D3EE' },
   { href: '/admin/finance/pnl', label: 'P&L', c1: '#E11D48', c2: '#FB7185' },
   { href: '/admin/finance/periods', label: 'Khoá kỳ', c1: '#9333EA', c2: '#C084FC' },
+  { href: '/admin/finance/period-review', label: 'Bill chờ kỳ', c1: '#BE123C', c2: '#FB7185' },
   { href: '/admin/finance/export', label: 'Xuất Excel', c1: '#15803D', c2: '#4ADE80' },
   { href: '/admin/reports', label: 'Báo cáo', c1: '#F59E0B', c2: '#EF4444' },
   { href: '/admin/audit', label: 'Audit', c1: '#6366F1', c2: '#06B6D4' },
@@ -51,6 +52,7 @@ const FINANCE_HREFS = new Set([
   '/admin/finance/suppliers',
   '/admin/finance/pnl',
   '/admin/finance/periods',
+  '/admin/finance/period-review',
   '/admin/finance/export',
 ]);
 

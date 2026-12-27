@@ -407,46 +407,117 @@ export class AuthService {
     if (input.payloadBytes > 32_000) {
       throw new BadRequestException('Lệnh in vượt quá kích thước cho phép');
     }
-    await this.assertNotLocked(`print:${input.ip || 'unknown'}`);
-    await this.bumpRate(`print:${input.ip || 'unknown'}`);
-    if (input.authorization?.startsWith('Bearer ')) {
-      const token = input.authorization.slice(7);
-      try {
-        const payload = this.jwt.verify(token) as AuthUser & { tokenVersion?: number };
-        const employee = await this.prisma.employee.findFirst({
-          where: { id: payload.sub, tenantId: payload.tenantId, isActive: true },
-          include: { employeeBranches: true },
-        });
-        if (!employee || employee.tokenVersion !== (payload.tokenVersion ?? 0)) {
-          throw new UnauthorizedException('Phiên đăng nhập không hợp lệ');
+    const failScope = `print-fail:${input.deviceId || input.ip || 'unknown'}`;
+    await this.assertNotLocked(failScope);
+    try {
+      if (input.authorization?.startsWith('Bearer ')) {
+        const token = input.authorization.slice(7);
+        try {
+          const payload = this.jwt.verify(token) as AuthUser & { tokenVersion?: number };
+          const employee = await this.prisma.employee.findFirst({
+            where: { id: payload.sub, tenantId: payload.tenantId, isActive: true },
+            include: { employeeBranches: true },
+          });
+          if (!employee || employee.tokenVersion !== (payload.tokenVersion ?? 0)) {
+            throw new UnauthorizedException('Phiên đăng nhập không hợp lệ');
+          }
+          if (input.branchId) assertBranchAccess(
+            {
+              sub: employee.id,
+              tenantId: employee.tenantId,
+              roleCode: employee.roleCode,
+              branchIds: employee.employeeBranches.map((b) => b.branchId),
+            },
+            input.branchId,
+          );
+          await this.bumpPrintSuccess(`print-ok:emp:${employee.id}`);
+          return { ok: true, tenantId: employee.tenantId, branchId: input.branchId ?? employee.employeeBranches[0]?.branchId };
+        } catch (err) {
+          if (err instanceof ForbiddenException) throw err;
+          throw new UnauthorizedException('Cần đăng nhập nhân viên hoặc thiết bị hợp lệ để in');
         }
-        if (input.branchId) assertBranchAccess(
-          {
-            sub: employee.id,
-            tenantId: employee.tenantId,
-            roleCode: employee.roleCode,
-            branchIds: employee.employeeBranches.map((b) => b.branchId),
-          },
-          input.branchId,
-        );
-        return { ok: true, tenantId: employee.tenantId, branchId: input.branchId ?? employee.employeeBranches[0]?.branchId };
-      } catch (err) {
-        if (err instanceof ForbiddenException) throw err;
-        throw new UnauthorizedException('Cần đăng nhập nhân viên hoặc thiết bị hợp lệ để in');
       }
-    }
-    if (input.deviceId && input.deviceToken) {
-      const hash = createHash('sha256').update(input.deviceToken).digest('hex');
-      const device = await this.prisma.device.findFirst({
-        where: { id: input.deviceId, type: 'POS', isActive: true, tokenHash: hash },
-      });
-      if (!device) throw new UnauthorizedException('Thiết bị in không hợp lệ');
-      if (input.branchId && input.branchId !== device.branchId) {
-        throw new ForbiddenException('Thiết bị không thuộc chi nhánh này');
+      if (input.deviceId && input.deviceToken) {
+        const hash = createHash('sha256').update(input.deviceToken).digest('hex');
+        const device = await this.prisma.device.findFirst({
+          where: { id: input.deviceId, type: 'POS', isActive: true, tokenHash: hash },
+        });
+        if (!device) throw new UnauthorizedException('Thiết bị in không hợp lệ');
+        if (input.branchId && input.branchId !== device.branchId) {
+          throw new ForbiddenException('Thiết bị không thuộc chi nhánh này');
+        }
+        await this.bumpPrintSuccess(`print-ok:dev:${device.id}`);
+        return { ok: true, tenantId: device.tenantId, branchId: device.branchId };
       }
-      return { ok: true, tenantId: device.tenantId, branchId: device.branchId };
+      throw new UnauthorizedException('Cần đăng nhập nhân viên hoặc thiết bị hợp lệ để in');
+    } catch (err) {
+      if (err instanceof UnauthorizedException) {
+        await this.bumpPrintFailure(failScope);
+      }
+      throw err;
     }
-    throw new UnauthorizedException('Cần đăng nhập nhân viên hoặc thiết bị hợp lệ để in');
+  }
+
+  async issueOfflinePrintTicket(deviceId?: string, deviceToken?: string, branchId?: string) {
+    if (!deviceId || !deviceToken) throw new UnauthorizedException('Cần thiết bị hợp lệ để cấp vé in offline');
+    const hash = createHash('sha256').update(deviceToken).digest('hex');
+    const device = await this.prisma.device.findFirst({
+      where: { id: deviceId, type: 'POS', isActive: true, tokenHash: hash },
+    });
+    if (!device) throw new UnauthorizedException('Thiết bị in không hợp lệ');
+    if (branchId && branchId !== device.branchId) {
+      throw new ForbiddenException('Thiết bị không thuộc chi nhánh này');
+    }
+    const { issuePrintTicket } = await import('../../pos/print/print-ticket');
+    return issuePrintTicket(device.id, device.branchId);
+  }
+
+  private printSuccessMax() {
+    return process.env.NODE_ENV === 'test' ? 40 : 400;
+  }
+
+  private printFailMax() {
+    return process.env.NODE_ENV === 'test' ? 5 : 10;
+  }
+
+  private async bumpPrintSuccess(scope: string) {
+    await this.assertNotLocked(scope);
+    await this.bumpRateLimited(scope, this.printSuccessMax());
+    const row = await this.prisma.authRateLimit.findUnique({ where: { scope } });
+    if (row?.lockedUntil && row.lockedUntil > new Date()) {
+      throw new ForbiddenException('Quá nhiều lần in. Vui lòng đợi rồi thử lại.');
+    }
+  }
+
+  private async bumpPrintFailure(scope: string) {
+    await this.bumpRateLimited(scope, this.printFailMax());
+  }
+
+  private async bumpRateLimited(scope: string, max: number) {
+    const id = randomUUID();
+    await this.prisma.$executeRaw`
+      INSERT INTO auth_rate_limits (id, scope, attempts, window_start)
+      VALUES (${id}, ${scope}, 1, NOW())
+      ON CONFLICT (scope) DO UPDATE SET
+        attempts = CASE
+          WHEN auth_rate_limits.window_start < NOW() - interval '15 minutes' THEN 1
+          ELSE auth_rate_limits.attempts + 1
+        END,
+        window_start = CASE
+          WHEN auth_rate_limits.window_start < NOW() - interval '15 minutes' THEN NOW()
+          ELSE auth_rate_limits.window_start
+        END,
+        locked_until = CASE
+          WHEN (
+            CASE
+              WHEN auth_rate_limits.window_start < NOW() - interval '15 minutes' THEN 1
+              ELSE auth_rate_limits.attempts + 1
+            END
+          ) >= ${max}
+          THEN NOW() + interval '15 minutes'
+          ELSE auth_rate_limits.locked_until
+        END
+    `;
   }
 
   private async assertNotLocked(scope: string) {

@@ -343,6 +343,11 @@ describe('Review Step 5 before pilot', () => {
         lines: [line()],
       })
       .expect(201);
+    await request(app.getHttpServer())
+      .post('/api/finance/periods/lock')
+      .set(auth(ownerToken))
+      .send({ period: '2026-12' })
+      .expect(201);
     const payLocked = await request(app.getHttpServer())
       .post(`/api/pos/orders/${created.body.id}/pay`)
       .set(auth(cashierToken))
@@ -352,6 +357,11 @@ describe('Review Step 5 before pilot', () => {
         occurredAt: '2026-07-10T03:00:00.000Z',
       });
     expect(payLocked.status).toBeGreaterThanOrEqual(400);
+    await request(app.getHttpServer())
+      .post('/api/finance/periods/unlock')
+      .set(auth(ownerToken))
+      .send({ period: '2026-12' })
+      .expect(201);
 
     const paid = await paidOrder();
     const voidLocked = await request(app.getHttpServer())

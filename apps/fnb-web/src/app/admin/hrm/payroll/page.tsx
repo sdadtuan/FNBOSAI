@@ -20,6 +20,8 @@ export default function PayrollPage() {
   const [rows, setRows] = useState<Run[]>([]);
   const [error, setError] = useState('');
   const [advance, setAdvance] = useState({ employeeId: '', amount: 0 });
+  const [advanceKey, setAdvanceKey] = useState('');
+  const [advancing, setAdvancing] = useState(false);
   const [bonuses, setBonuses] = useState<Record<string, number>>({});
   const [employees, setEmployees] = useState<{ id: string; fullName: string }[]>([]);
   const isOwner = typeof window !== 'undefined' && getUser()?.roleCode === 'OWNER';
@@ -79,7 +81,16 @@ export default function PayrollPage() {
       <section className="card p-6 mb-5 flex flex-wrap gap-2">
         <input className="input max-w-xs" placeholder="Mã nhân viên tạm ứng" value={advance.employeeId} onChange={(e) => setAdvance({ ...advance, employeeId: e.target.value })} />
         <input className="input max-w-[140px]" type="number" value={advance.amount} onChange={(e) => setAdvance({ ...advance, amount: Number(e.target.value) })} />
-        <button className="btn" onClick={() => api('/hrm/advances', { method: 'POST', body: JSON.stringify({ employeeId: advance.employeeId, branchId, amount: advance.amount, cashAccountType: 'CASH', period }) }).then(() => load()).catch((err) => setError(err instanceof Error ? err.message : 'Không tạm ứng được'))}>Tạm ứng</button>
+        <button className="btn" disabled={advancing} onClick={() => {
+          if (advancing) return;
+          const key = advanceKey || crypto.randomUUID();
+          setAdvanceKey(key);
+          setAdvancing(true);
+          void api('/hrm/advances', { method: 'POST', body: JSON.stringify({ employeeId: advance.employeeId, branchId, amount: advance.amount, cashAccountType: 'CASH', period, idempotencyKey: key }) })
+            .then(() => { setAdvanceKey(''); return load(); })
+            .catch((err) => setError(err instanceof Error ? err.message : 'Không tạm ứng được'))
+            .finally(() => setAdvancing(false));
+        }}>Tạm ứng</button>
       </section>
       {rows.map((run) => (
         <section key={run.id} className="card p-6 mb-5">

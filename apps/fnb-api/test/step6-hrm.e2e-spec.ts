@@ -150,7 +150,7 @@ describe('Step 6 HRM', () => {
     await request(app.getHttpServer())
       .post('/api/hrm/advances')
       .set(auth(accountantToken))
-      .send({ employeeId: cashierId, branchId, amount: 50000, cashAccountType: 'CASH', period: '2026-08' })
+      .send({ employeeId: cashierId, branchId, amount: 50000, cashAccountType: 'CASH', period: '2026-08', idempotencyKey: `adv-${Date.now()}` })
       .expect(201);
     const sheet = await request(app.getHttpServer())
       .post('/api/hrm/timesheets/generate')

@@ -598,7 +598,13 @@ export class FinanceService {
       where: { id: paymentId, payableId, tenantId: user.tenantId },
     });
     if (!payment) throw new NotFoundException('Không tìm thấy lần thanh toán');
-    await this.assertPeriodOpen(user.tenantId, new Date());
+    const payable = await this.prisma.supplierPayable.findFirst({ where: { id: payableId, tenantId: user.tenantId } });
+    if (!payable) throw new NotFoundException('Không tìm thấy công nợ');
+    const doc = await this.prisma.stockDoc.findFirst({ where: { id: payable.stockDocId, tenantId: user.tenantId } });
+    if (!doc) throw new BadRequestException('Không tìm thấy phiếu nhập của công nợ');
+    assertBranchAccess(user, doc.branchId);
+    await this.assertPeriodOpen(user.tenantId, new Date(), doc.branchId);
+    await this.assertPeriodOpen(user.tenantId, payment.paidAt, doc.branchId);
     await this.prisma.$transaction(async (tx) => {
       const claimed = await tx.payablePayment.updateMany({
         where: { id: payment.id, tenantId: user.tenantId, reversedAt: null },

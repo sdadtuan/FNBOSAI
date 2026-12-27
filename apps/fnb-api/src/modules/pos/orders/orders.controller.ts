@@ -48,6 +48,12 @@ export class OrdersController {
     return this.orders.mismatches(user, branchId);
   }
 
+  @Get('period-review')
+  @Roles('OWNER', 'ACCOUNTANT_HR')
+  periodReview(@CurrentUser() user: AuthUser, @Query('branchId') branchId?: string) {
+    return this.orders.listPeriodReview(user, branchId);
+  }
+
   @Post()
   create(@CurrentUser() user: AuthUser, @Body() dto: CreateOrderDto) {
     return this.orders.create(user, dto);
@@ -72,6 +78,25 @@ export class OrdersController {
   @Patch(':id')
   update(@CurrentUser() user: AuthUser, @Param('id') id: string, @Body() dto: UpdateOrderDto) {
     return this.orders.update(user, id, dto);
+  }
+
+  @Post(':id/period-review')
+  @Roles('OWNER', 'ACCOUNTANT_HR')
+  processPeriodReview(
+    @CurrentUser() user: AuthUser,
+    @Param('id') id: string,
+    @Body() body: { reason?: string },
+  ) {
+    return this.orders.processPeriodReview(user, id, body.reason);
+  }
+
+  @Post(':id/lines/replace')
+  replaceLines(
+    @CurrentUser() user: AuthUser,
+    @Param('id') id: string,
+    @Body() body: { lines: OrderLineInputDto[] },
+  ) {
+    return this.orders.replaceLines(user, id, body.lines ?? []);
   }
 
   @Post(':id/lines')

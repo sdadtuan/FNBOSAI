@@ -150,6 +150,12 @@ export class PayRuleDto {
   @IsNumber()
   @Min(0)
   latePenaltyMaxVnd?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0.5)
+  standardHoursMonth?: number;
 }
 
 export class AdjustmentRequestDto {
@@ -198,9 +204,8 @@ export class AdvanceDto {
   @IsIn(['CASH', 'BANK', 'QR'])
   cashAccountType?: 'CASH' | 'BANK' | 'QR';
 
-  @IsOptional()
   @IsString()
-  idempotencyKey?: string;
+  idempotencyKey!: string;
 }
 
 export class BonusItemDto {
@@ -245,6 +250,9 @@ export class PayrollAdjustDto {
 }
 
 export class TimesheetPatchDto {
+  @IsString()
+  reason!: string;
+
   @IsOptional()
   @IsArray()
   lines?: Array<{ employeeId: string; workHours?: number; shiftCount?: number; overtimeHours?: number }>;

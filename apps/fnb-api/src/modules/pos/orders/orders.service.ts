@@ -15,7 +15,7 @@ import {
   CASHIER_DISCOUNT_LIMIT_PCT,
   SHIFT_APPROVE_ROLES,
 } from '../../../common/types';
-import { assertBranchAccess } from '../../../common/branch-scope';
+import { assertBranchAccess, scopedBranchIds } from '../../../common/branch-scope';
 import { assertPeriodOpenForBranch, isPeriodClosedForBranch } from '../../../common/accounting-period';
 import { serializeDecimals, toDecimal, toNumber } from '../../../common/money';
 import { PricingService, LineInput, QuotedLine } from '../pricing/pricing.service';
@@ -256,6 +256,122 @@ export class OrdersService {
     return this.get(user, id);
   }
 
+  async replaceLines(user: AuthUser, orderId: string, lines: LineInput[]) {
+    if (!lines.length) throw new BadRequestException('Đơn chưa có món');
+    const order = await this.requireMutable(user, orderId);
+    if (order.pendingPeriodReview) throw new BadRequestException('Bill chờ xử lý kỳ khoá, không sửa món');
+    const quoted: QuotedLine[] = [];
+    for (const input of lines) {
+      quoted.push(await this.pricing.quoteLine(user.tenantId, order.branchId, input));
+    }
+    await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM orders WHERE id = ${orderId} AND tenant_id = ${user.tenantId} FOR UPDATE`;
+      const locked = await tx.order.findFirst({ where: { id: orderId, tenantId: user.tenantId } });
+      if (!locked || (locked.status !== 'OPEN' && locked.status !== 'HELD')) {
+        throw new BadRequestException('Bill đã thanh toán không được sửa');
+      }
+      const existing = await tx.orderLine.findMany({ where: { orderId, tenantId: user.tenantId }, select: { id: true } });
+      const lineIds = existing.map((l) => l.id);
+      if (lineIds.length) {
+        await tx.orderLineOption.deleteMany({ where: { tenantId: user.tenantId, orderLineId: { in: lineIds } } });
+        await tx.orderLine.deleteMany({ where: { id: { in: lineIds } } });
+      }
+      for (const row of quoted) {
+        await tx.orderLine.create({
+          data: {
+            tenantId: user.tenantId,
+            orderId,
+            menuItemId: row.menuItemId,
+            variantId: row.variantId,
+            itemName: row.itemName,
+            variantName: row.variantName,
+            qty: row.qty,
+            unitPrice: toDecimal(row.unitPrice),
+            lineTotal: toDecimal(row.lineTotal),
+            note: row.note,
+            options: {
+              create: row.options.map((o) => ({
+                tenantId: user.tenantId,
+                optionId: o.optionId,
+                groupName: o.groupName,
+                nameSnapshot: o.nameSnapshot,
+                priceDelta: toDecimal(o.priceDelta),
+              })),
+            },
+          },
+        });
+      }
+    });
+    await this.recalc(user.tenantId, orderId);
+    return this.get(user, orderId);
+  }
+
+  async listPeriodReview(user: AuthUser, branchId?: string) {
+    if (!['OWNER', 'ACCOUNTANT_HR'].includes(user.roleCode)) {
+      throw new ForbiddenException('Chỉ chủ quán hoặc kế toán được xử lý bill chờ kỳ');
+    }
+    if (branchId) assertBranchAccess(user, branchId);
+    const ids = scopedBranchIds(user);
+    return this.prisma.order.findMany({
+      where: {
+        tenantId: user.tenantId,
+        pendingPeriodReview: true,
+        ...(branchId ? { branchId } : ids ? { branchId: { in: ids } } : {}),
+      },
+      include: this.include,
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  async processPeriodReview(user: AuthUser, id: string, reason?: string) {
+    if (!['OWNER', 'ACCOUNTANT_HR'].includes(user.roleCode)) {
+      throw new ForbiddenException('Chỉ chủ quán hoặc kế toán được xử lý bill chờ kỳ');
+    }
+    if (!reason?.trim()) throw new BadRequestException('Xử lý bill chờ kỳ bắt buộc có lý do');
+    const order = await this.prisma.order.findFirst({ where: { id, tenantId: user.tenantId } });
+    if (!order || !order.pendingPeriodReview) throw new BadRequestException('Bill không chờ xử lý kỳ khoá');
+    assertBranchAccess(user, order.branchId);
+    await assertPeriodOpenForBranch(this.prisma, user.tenantId, order.branchId, new Date());
+    const payments = Array.isArray(order.pendingPaymentsJson) ? order.pendingPaymentsJson as Array<{ method: 'CASH' | 'BANK_QR'; amount: number; tendered?: number }> : [];
+    if (!payments.length) throw new BadRequestException('Bill chờ kỳ chưa có thanh toán lưu sẵn');
+    await this.prisma.order.update({
+      where: { id },
+      data: { status: 'OPEN', pendingPeriodReview: false },
+    });
+    try {
+      await this.pay(
+        user,
+        id,
+        {
+          idempotencyKey: `period-review:${id}`,
+          payments,
+          offline: true,
+        },
+        { fromSync: true, allowClosedShift: true },
+      );
+    } catch (err) {
+      await this.prisma.order.update({
+        where: { id },
+        data: { status: 'HELD', pendingPeriodReview: true },
+      });
+      throw err;
+    }
+    await this.prisma.order.update({
+      where: { id },
+      data: { pendingPeriodReview: false, pendingPaymentsJson: Prisma.JsonNull },
+    });
+    await this.audit.append({
+      tenantId: user.tenantId,
+      branchId: order.branchId,
+      actorId: user.sub,
+      action: 'ORDER_PERIOD_REVIEW',
+      entityType: 'Order',
+      entityId: id,
+      afterJson: { reason, paidAt: new Date().toISOString() },
+    });
+    return this.get(user, id);
+  }
+
   async addLine(user: AuthUser, orderId: string, input: LineInput) {
     const order = await this.requireMutable(user, orderId);
     const quoted = await this.pricing.quoteLine(user.tenantId, order.branchId, input);
@@ -347,6 +463,7 @@ export class OrdersService {
   async recall(user: AuthUser, id: string) {
     const order = await this.get(user, id);
     if (order.status !== 'HELD') throw new BadRequestException('Đơn không ở trạng thái treo');
+    if (order.pendingPeriodReview) throw new BadRequestException('Bill chờ xử lý kỳ khoá, không gọi lại');
     await this.shifts.requireOpenShift(user.tenantId, order.branchId);
     await this.prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM orders WHERE id = ${id} AND tenant_id = ${user.tenantId} FOR UPDATE`;
@@ -411,7 +528,7 @@ export class OrdersService {
     return this.get(user, id);
   }
 
-  async pay(user: AuthUser, id: string, dto: PayOrderDto, opts?: { fromSync?: boolean }) {
+  async pay(user: AuthUser, id: string, dto: PayOrderDto, opts?: { fromSync?: boolean; allowClosedShift?: boolean }) {
     if (dto.offline && !opts?.fromSync) {
       throw new BadRequestException('Chỉ luồng đồng bộ offline của máy chủ được đánh dấu offline');
     }
@@ -433,8 +550,19 @@ export class OrdersService {
     if (order.status !== 'OPEN') {
       throw new BadRequestException('Chỉ thanh toán đơn đang mở');
     }
-    await this.shifts.requireOpenShift(user.tenantId, order.branchId);
-    const occurredAt = dto.occurredAt ? new Date(dto.occurredAt) : new Date();
+    if (!opts?.allowClosedShift) {
+      await this.shifts.requireOpenShift(user.tenantId, order.branchId);
+    }
+    if (order.pendingPeriodReview) {
+      throw new BadRequestException('Bill chờ xử lý kỳ khoá, không thanh toán thông thường');
+    }
+    let occurredAt = new Date();
+    if (opts?.fromSync) {
+      occurredAt = dto.occurredAt ? new Date(dto.occurredAt) : new Date();
+      if (Number.isNaN(occurredAt.getTime()) || occurredAt.getTime() > Date.now() + 60_000) {
+        throw new BadRequestException('Thời điểm bán offline không hợp lệ');
+      }
+    }
     if (!opts?.fromSync) {
       await assertPeriodOpenForBranch(this.prisma, user.tenantId, order.branchId, occurredAt);
     }
@@ -470,7 +598,7 @@ export class OrdersService {
 
       await tx.$queryRaw`SELECT id FROM shifts WHERE id = ${order.shiftId} AND tenant_id = ${user.tenantId} FOR UPDATE`;
       const shift = await tx.shift.findFirst({ where: { id: order.shiftId, tenantId: user.tenantId } });
-      if (!shift || shift.status !== 'OPEN') {
+      if (!shift || (shift.status !== 'OPEN' && !opts?.allowClosedShift)) {
         throw new BadRequestException('Ca đã khoá');
       }
       await tx.$queryRaw`SELECT id FROM orders WHERE id = ${id} AND tenant_id = ${user.tenantId} FOR UPDATE`;
@@ -587,6 +715,11 @@ export class OrdersService {
     if (existing?.status === 'PAID') return this.hideCost(user, existing);
     if (existing?.pendingPeriodReview) return this.hideCost(user, existing);
 
+    const occurredAt = dto.occurredAt ? new Date(dto.occurredAt) : new Date();
+    if (Number.isNaN(occurredAt.getTime()) || occurredAt.getTime() > Date.now() + 60_000) {
+      throw new BadRequestException('Thời điểm bán offline không hợp lệ');
+    }
+
     let created =
       existing ??
       (await this.create(user, {
@@ -614,11 +747,14 @@ export class OrdersService {
       created && typeof created === 'object' && 'id' in created ? String(created.id) : '';
     if (!createdId) throw new BadRequestException('Không tạo được đơn đồng bộ');
 
-    const occurredAt = dto.occurredAt ? new Date(dto.occurredAt) : new Date();
     if (await isPeriodClosedForBranch(this.prisma, user.tenantId, dto.branchId, occurredAt)) {
       await this.prisma.order.update({
         where: { id: createdId },
-        data: { status: 'HELD', pendingPeriodReview: true },
+        data: {
+          status: 'HELD',
+          pendingPeriodReview: true,
+          pendingPaymentsJson: dto.payments as unknown as Prisma.InputJsonValue,
+        },
       });
       const held = await this.get(user, createdId);
       return this.hideCost(user, held);

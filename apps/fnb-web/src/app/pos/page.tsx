@@ -163,6 +163,23 @@ export default function PosPage() {
         setMenu(data);
         setCatId(data.categories[0]?.id ?? '');
         await cacheMenu(user.tenantId, branchId, deviceId, data);
+        const savedDevice = localStorage.getItem(`fnb_device_${user.tenantCode}_${branchId}`);
+        const creds = savedDevice ? (JSON.parse(savedDevice) as { deviceId: string; deviceToken: string }) : null;
+        if (creds) {
+          const ticketRes = await fetch('/api/print-bridge/offline-ticket', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Device-Id': creds.deviceId,
+              'X-Device-Token': creds.deviceToken,
+            },
+            body: JSON.stringify({ branchId }),
+          }).catch(() => null);
+          if (ticketRes?.ok) {
+            const ticketBody = (await ticketRes.json()) as { ticket?: string };
+            if (ticketBody.ticket) localStorage.setItem(`fnb_print_ticket_${branchId}`, ticketBody.ticket);
+          }
+        }
         const warns = await api<{ name: string; qtyBase: number; minQty: number }[]>(
           `/pos/branches/${branchId}/stock-warnings`,
         );
@@ -275,14 +292,34 @@ export default function PosPage() {
       setPayOpen(false);
       await refreshPending();
       try {
+        const savedDevice = user ? localStorage.getItem(`fnb_device_${user.tenantCode}_${branchId}`) : null;
+        const creds = savedDevice ? (JSON.parse(savedDevice) as { deviceId: string; deviceToken: string }) : null;
+        if (creds) {
+          const ticketRes = await fetch('/api/print-bridge/offline-ticket', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Device-Id': creds.deviceId,
+              'X-Device-Token': creds.deviceToken,
+            },
+            body: JSON.stringify({ branchId }),
+          }).catch(() => null);
+          if (ticketRes?.ok) {
+            const ticketBody = (await ticketRes.json()) as { ticket?: string };
+            if (ticketBody.ticket) localStorage.setItem(`fnb_print_ticket_${branchId}`, ticketBody.ticket);
+          }
+        }
         await fetch('/print-bridge/print', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             ...(getToken() ? { Authorization: `Bearer ${getToken()}` } : {}),
+            ...(creds ? { 'X-Device-Id': creds.deviceId, 'X-Device-Token': creds.deviceToken } : {}),
+            ...(localStorage.getItem(`fnb_print_ticket_${branchId}`) ? { 'X-Print-Ticket': localStorage.getItem(`fnb_print_ticket_${branchId}`)! } : {}),
           },
           body: JSON.stringify({
             id: bill.idempotencyKey,
+            branchId,
             jobType: 'RECEIPT',
             payloadJson: {
               title: 'HOÁ ĐƠN OFFLINE',
@@ -307,13 +344,7 @@ export default function PosPage() {
     const apiLines = lines.map(({ name: _n, unitPrice: _p, ...rest }) => rest);
     let orderId = activeOrderId;
     if (orderId) {
-      const current = await api<Order>(`/pos/orders/${orderId}`);
-      for (const existing of current.lines) {
-        await api(`/pos/orders/${orderId}/lines/${existing.id}`, { method: 'DELETE' });
-      }
-      for (const line of apiLines) {
-        await api(`/pos/orders/${orderId}/lines`, { method: 'POST', body: JSON.stringify(line) });
-      }
+      await api(`/pos/orders/${orderId}/lines/replace`, { method: 'POST', body: JSON.stringify({ lines: apiLines }) });
     } else {
       const order = await api<Order>('/pos/orders', {
         method: 'POST',
@@ -348,21 +379,17 @@ export default function PosPage() {
     if (!cart.length) return;
     let orderId = activeOrderId;
     if (orderId) {
-      const current = await api<Order>(`/pos/orders/${orderId}`);
-      for (const existing of current.lines) {
-        await api(`/pos/orders/${orderId}/lines/${existing.id}`, { method: 'DELETE' });
-      }
-      for (const line of cart) {
-        await api(`/pos/orders/${orderId}/lines`, {
-          method: 'POST',
-          body: JSON.stringify({
+      await api(`/pos/orders/${orderId}/lines/replace`, {
+        method: 'POST',
+        body: JSON.stringify({
+          lines: cart.map((line) => ({
             menuItemId: line.menuItemId,
             variantId: line.variantId,
             optionIds: line.optionIds,
             qty: line.qty,
-          }),
-        });
-      }
+          })),
+        }),
+      });
     } else {
       const order = await api<Order>('/pos/orders', {
         method: 'POST',

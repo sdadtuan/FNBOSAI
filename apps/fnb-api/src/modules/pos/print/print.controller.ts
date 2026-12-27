@@ -43,6 +43,15 @@ export class PrintBridgeController {
     private readonly auth: AuthService,
   ) {}
 
+  @Post('offline-ticket')
+  offlineTicket(
+    @Headers('x-device-id') deviceId?: string,
+    @Headers('x-device-token') deviceToken?: string,
+    @Body() body?: { branchId?: string },
+  ) {
+    return this.auth.issueOfflinePrintTicket(deviceId, deviceToken, body?.branchId);
+  }
+
   @Post('authorize')
   authorize(
     @Req() req: Request,

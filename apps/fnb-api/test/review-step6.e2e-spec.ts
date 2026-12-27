@@ -718,7 +718,7 @@ describe('Review Step 6 before pilot', () => {
     const patchSheet = await request(app.getHttpServer())
       .patch(`/api/hrm/timesheets/${draft.id}`)
       .set(auth(managerToken))
-      .send({ lines: (draft.lines ?? []).map((l: { workHours: number }) => ({ ...l, workHours: originalHours + 1 })) });
+      .send({ reason: 'Điều chỉnh giờ nháp', lines: (draft.lines ?? []).map((l: { workHours: number }) => ({ ...l, workHours: originalHours + 1 })) });
     if (draft.status === 'APPROVED') {
       expect(patchSheet.status).toBeGreaterThanOrEqual(400);
     } else if (patchSheet.status === 404 || patchSheet.status === 405) {

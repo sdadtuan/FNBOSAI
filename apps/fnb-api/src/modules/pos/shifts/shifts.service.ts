@@ -152,6 +152,7 @@ export class ShiftsService {
           tenantId: user.tenantId,
           shiftId,
           status: { in: ['OPEN', 'HELD'] },
+          pendingPeriodReview: false,
         },
       });
       if (openOrders > 0) {

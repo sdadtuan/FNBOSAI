@@ -1,6 +1,23 @@
+import { createHmac, timingSafeEqual } from 'crypto';
 import { NextRequest, NextResponse } from 'next/server';
 
 const MAX_PRINT_BYTES = 32_000;
+
+function verifyPrintTicket(ticket: string | null, deviceId: string | null, branchId: string | undefined) {
+  const secret = process.env.PRINT_BRIDGE_TOKEN || '';
+  if (!ticket || !deviceId || !branchId || !secret) return false;
+  const parts = ticket.split('.');
+  if (parts.length !== 5 || parts[0] !== 'v1') return false;
+  const [, ticketDevice, ticketBranch, expRaw, sig] = parts;
+  const exp = Number(expRaw);
+  if (!Number.isFinite(exp) || exp < Date.now()) return false;
+  if (ticketDevice !== deviceId || ticketBranch !== branchId) return false;
+  const payload = `${ticketDevice}.${ticketBranch}.${expRaw}`;
+  const expected = createHmac('sha256', secret).update(payload).digest('hex');
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
 
 export async function POST(req: NextRequest) {
   const token = process.env.PRINT_BRIDGE_TOKEN;
@@ -17,11 +34,13 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ ok: false, message: 'Lệnh in không hợp lệ' }, { status: 400 });
   }
   const authorization = req.headers.get('authorization') ?? undefined;
-  const deviceId = req.headers.get('x-device-id') ?? undefined;
-  const deviceToken = req.headers.get('x-device-token') ?? undefined;
-  if (!authorization && !(deviceId && deviceToken)) {
+  const deviceId = req.headers.get('x-device-id');
+  const deviceToken = req.headers.get('x-device-token');
+  const printTicket = req.headers.get('x-print-ticket');
+  if (!authorization && !(deviceId && deviceToken) && !printTicket) {
     return NextResponse.json({ ok: false, message: 'Cần đăng nhập nhân viên hoặc thiết bị hợp lệ để in' }, { status: 401 });
   }
+  let authorized = false;
   try {
     const authRes = await fetch(`${apiBase.replace(/\/$/, '')}/api/print-bridge/authorize`, {
       method: 'POST',
@@ -40,10 +59,15 @@ export async function POST(req: NextRequest) {
     if (!authRes.ok) {
       return NextResponse.json({ ok: false, message: 'Không được phép in trên chi nhánh này' }, { status: authRes.status === 403 ? 403 : 401 });
     }
+    authorized = true;
   } catch {
-    if (!(deviceId && deviceToken) && !authorization) {
-      return NextResponse.json({ ok: false, message: 'Cần đăng nhập nhân viên hoặc thiết bị hợp lệ để in' }, { status: 401 });
+    authorized = verifyPrintTicket(printTicket, deviceId, parsed.branchId);
+    if (!authorized) {
+      return NextResponse.json({ ok: false, message: 'Không xác minh được quyền in khi mất kết nối API' }, { status: 401 });
     }
+  }
+  if (!authorized) {
+    return NextResponse.json({ ok: false, message: 'Không được phép in' }, { status: 401 });
   }
   if (!token) {
     return NextResponse.json({ ok: false, message: 'PRINT_BRIDGE_TOKEN is required' }, { status: 503 });

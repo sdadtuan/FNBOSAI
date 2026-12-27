@@ -33,6 +33,12 @@ export function getUser(): SessionUser | null {
 export function clearSession() {
   localStorage.removeItem('fnb_token');
   localStorage.removeItem('fnb_user');
+  if (typeof navigator !== 'undefined' && navigator.serviceWorker?.controller) {
+    navigator.serviceWorker.controller.postMessage({ type: 'CLEAR' });
+  }
+  if (typeof caches !== 'undefined') {
+    void caches.keys().then((keys) => Promise.all(keys.filter((key) => key.startsWith('fnbosai-pos-shell')).map((key) => caches.delete(key))));
+  }
 }
 
 export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {

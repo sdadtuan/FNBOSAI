@@ -6,6 +6,7 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { randomBytes } from 'crypto';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../core/audit/audit.service';
 import { AuthService } from '../core/auth/auth.service';
@@ -73,6 +74,14 @@ export class HrmService {
     }
   }
 
+  private async assertEmployeeVisible(user: AuthUser, branchIds: string[]) {
+    const ids = scopedBranchIds(user);
+    if (!ids) return;
+    if (!branchIds.some((id) => ids.includes(id))) {
+      throw new ForbiddenException('Bạn không được thao tác trên chi nhánh này');
+    }
+  }
+
   private async assertTenantBranch(user: AuthUser, branchId: string) {
     const branch = await this.prisma.branch.findFirst({ where: { id: branchId, tenantId: user.tenantId } });
     if (!branch) throw new NotFoundException('Không tìm thấy chi nhánh');
@@ -106,8 +115,12 @@ export class HrmService {
     },
   ) {
     this.assertSalaryView(user);
-    const emp = await this.prisma.employee.findFirst({ where: { id: dto.employeeId, tenantId: user.tenantId } });
+    const emp = await this.prisma.employee.findFirst({
+      where: { id: dto.employeeId, tenantId: user.tenantId },
+      include: { employeeBranches: true },
+    });
     if (!emp) throw new NotFoundException('Không tìm thấy nhân viên');
+    await this.assertEmployeeVisible(user, emp.employeeBranches.map((b) => b.branchId));
     const existing = await this.prisma.employeeProfile.findUnique({ where: { employeeId: dto.employeeId } });
     const data = {
       contractType: dto.contractType,
@@ -146,6 +159,8 @@ export class HrmService {
       include: { employee: { select: { id: true, fullName: true, roleCode: true } } },
     });
     if (!row) throw new NotFoundException('Chưa có hồ sơ lương');
+    const links = await this.prisma.employeeBranch.findMany({ where: { employeeId, tenantId: user.tenantId } });
+    await this.assertEmployeeVisible(user, links.map((b) => b.branchId));
     return row;
   }
 
@@ -171,6 +186,8 @@ export class HrmService {
       where: { employeeId, tenantId: user.tenantId },
     });
     if (!profile) throw new NotFoundException('Chưa có hồ sơ lương');
+    const links = await this.prisma.employeeBranch.findMany({ where: { employeeId, tenantId: user.tenantId } });
+    await this.assertEmployeeVisible(user, links.map((b) => b.branchId));
     const qrToken = randomBytes(16).toString('hex');
     const saved = await this.prisma.employeeProfile.update({
       where: { id: profile.id },
@@ -375,6 +392,7 @@ export class HrmService {
       lateGraceMinutes?: number;
       laborCostTargetPct?: number;
       latePenaltyMaxVnd?: number;
+      standardHoursMonth?: number;
     },
   ) {
     this.assertSalaryView(user);
@@ -384,19 +402,25 @@ export class HrmService {
       lateGraceMinutes: dto.lateGraceMinutes,
       laborCostTargetPct: dto.laborCostTargetPct,
       latePenaltyMax: dto.latePenaltyMaxVnd,
+      standardHoursMonth: dto.standardHoursMonth,
     };
     const saved = await this.prisma.payRule.upsert({
       where: { tenantId: user.tenantId },
       update: data,
       create: { tenantId: user.tenantId, ...data },
     });
-    return { ...saved, latePenaltyMaxVnd: saved.latePenaltyMax };
+    return { ...saved, latePenaltyMaxVnd: saved.latePenaltyMax, standardHoursMonth: saved.standardHoursMonth };
   }
 
   async getPayRule(user: AuthUser) {
     this.assertSalaryView(user);
     const rule = await this.payRule(user.tenantId);
-    return { ...rule, latePenaltyMaxVnd: rule.latePenaltyMax };
+    return { ...rule, latePenaltyMaxVnd: rule.latePenaltyMax, standardHoursMonth: rule.standardHoursMonth };
+  }
+
+  private standardHoursFor(rule: { standardHoursMonth: Prisma.Decimal | number | string | null }, year: number, month: number) {
+    const configured = rule.standardHoursMonth == null ? 0 : toNumber(rule.standardHoursMonth);
+    return configured > 0 ? configured : expectedStandardHoursInMonth(year, month);
   }
 
   async clock(dto: {
@@ -557,62 +581,75 @@ export class HrmService {
     }))?.branchId;
     if (!branchId) throw new BadRequestException('Nhân viên chưa gán chi nhánh');
     await this.assertTenantBranch(user, branchId);
-    const claimed = await this.prisma.attendanceAdjustment.updateMany({
-      where: { id, tenantId: user.tenantId, status: 'PENDING' },
-      data: { status: 'APPROVED', approvedBy: user.sub },
-    });
-    if (claimed.count === 0) {
-      return this.prisma.attendanceAdjustment.findFirstOrThrow({ where: { id } });
-    }
-    const period = workDate.slice(0, 7);
-    const sheet = await this.prisma.timesheet.findUnique({
-      where: { tenantId_branchId_period: { tenantId: user.tenantId, branchId, period } },
-    });
-    const device = await this.prisma.device.findFirst({
-      where: { tenantId: user.tenantId, branchId, type: 'POS', isActive: true },
-    });
-    if (!device) throw new BadRequestException('Chưa có thiết bị POS để ghi bổ sung công');
     const start = row.requestedIn ?? roster?.shiftTemplate.startTime ?? '08:00';
     const end = row.requestedOut ?? roster?.shiftTemplate.endTime ?? '17:00';
     const branch = await this.prisma.branch.findFirstOrThrow({ where: { id: branchId } });
     const from = zonedLocalToUtc(workDate, '00:00', branch.timezone);
-    const to = zonedLocalToUtc(workDate, '23:59', branch.timezone);
-    const existing = await this.prisma.attendanceLog.findMany({
-      where: { tenantId: user.tenantId, employeeId: row.employeeId, punchedAt: { gte: from, lte: to } },
+    const overnight = hhmmToMinutes(end) != null && hhmmToMinutes(start) != null && (hhmmToMinutes(end) as number) <= (hhmmToMinutes(start) as number);
+    const to = zonedLocalToUtc(overnight ? addCalendarDays(workDate, 1) : workDate, '23:59', branch.timezone);
+    const inAt = zonedLocalToUtc(workDate, start, branch.timezone);
+    const outAt = zonedLocalToUtc(overnight ? addCalendarDays(workDate, 1) : workDate, end, branch.timezone);
+
+    let newlyApproved = false;
+    const approved = await this.prisma.$transaction(async (tx) => {
+      const claimed = await tx.attendanceAdjustment.updateMany({
+        where: { id, tenantId: user.tenantId, status: 'PENDING' },
+        data: { status: 'APPROVED', approvedBy: user.sub },
+      });
+      if (claimed.count === 0) {
+        return tx.attendanceAdjustment.findFirstOrThrow({ where: { id } });
+      }
+      newlyApproved = true;
+      const existing = await tx.attendanceLog.findMany({
+        where: { tenantId: user.tenantId, employeeId: row.employeeId, punchedAt: { gte: from, lte: to } },
+      });
+      const upsertPunch = async (direction: 'IN' | 'OUT', punchedAt: Date) => {
+        const current = existing.find((l) => l.direction === direction);
+        if (!current) {
+          await tx.attendanceLog.create({
+            data: {
+              tenantId: user.tenantId,
+              branchId,
+              employeeId: row.employeeId,
+              deviceId: null,
+              direction,
+              method: 'MANUAL',
+              punchedAt,
+            },
+          });
+          return;
+        }
+        if (current.punchedAt.getTime() === punchedAt.getTime()) return;
+        await tx.attendanceLogRevision.create({
+          data: {
+            tenantId: user.tenantId,
+            attendanceLogId: current.id,
+            adjustmentId: id,
+            previousPunchedAt: current.punchedAt,
+            newPunchedAt: punchedAt,
+          },
+        });
+        await tx.attendanceLog.update({ where: { id: current.id }, data: { punchedAt, method: 'MANUAL' } });
+      };
+      await upsertPunch('IN', inAt);
+      await upsertPunch('OUT', outAt);
+      return tx.attendanceAdjustment.findFirstOrThrow({ where: { id } });
     });
-    if (!existing.some((l) => l.direction === 'IN')) {
-      await this.prisma.attendanceLog.create({
-        data: {
-          tenantId: user.tenantId,
-          branchId,
-          employeeId: row.employeeId,
-          deviceId: device.id,
-          direction: 'IN',
-          method: 'PIN',
-          punchedAt: zonedLocalToUtc(workDate, start, branch.timezone),
-        },
-      });
-    }
-    if (!existing.some((l) => l.direction === 'OUT')) {
-      const overnight = hhmmToMinutes(end) != null && hhmmToMinutes(start) != null && (hhmmToMinutes(end) as number) <= (hhmmToMinutes(start) as number);
-      await this.prisma.attendanceLog.create({
-        data: {
-          tenantId: user.tenantId,
-          branchId,
-          employeeId: row.employeeId,
-          deviceId: device.id,
-          direction: 'OUT',
-          method: 'PIN',
-          punchedAt: zonedLocalToUtc(overnight ? addCalendarDays(workDate, 1) : workDate, end, branch.timezone),
-        },
-      });
-    }
-    if (sheet?.status === 'APPROVED') {
+
+    const period = workDate.slice(0, 7);
+    const sheet = await this.prisma.timesheet.findUnique({
+      where: { tenantId_branchId_period: { tenantId: user.tenantId, branchId, period } },
+    });
+    if (newlyApproved && sheet?.status === 'APPROVED') {
       const nextPeriod = nextPeriodOf(period);
       const lockedRun = await this.prisma.payrollRun.findFirst({
-        where: { tenantId: user.tenantId, branchId, period },
+        where: { tenantId: user.tenantId, branchId, period, status: 'LOCKED' },
+        include: { lines: true },
       });
       if (lockedRun) {
+        const oldLabor = toNumber(lockedRun.lines.find((l) => l.employeeId === row.employeeId)?.laborCost ?? 0);
+        const newLabor = await this.estimateEmployeeLabor(user.tenantId, branchId, row.employeeId, period);
+        const amount = Math.round(newLabor - oldLabor);
         await this.prisma.payrollAdjustment
           .create({
             data: {
@@ -620,7 +657,7 @@ export class HrmService {
               payrollRunId: lockedRun.id,
               employeeId: row.employeeId,
               period: nextPeriod,
-              amount: 0,
+              amount,
               reason: `BR-19 bổ sung công ${workDate}: ${row.reason}`,
               createdById: user.sub,
             },
@@ -636,7 +673,63 @@ export class HrmService {
       entityType: 'AttendanceAdjustment',
       entityId: id,
     });
-    return this.prisma.attendanceAdjustment.findFirstOrThrow({ where: { id } });
+    return approved;
+  }
+
+  private async estimateEmployeeLabor(tenantId: string, branchId: string, employeeId: string, period: string) {
+    const branch = await this.prisma.branch.findFirstOrThrow({ where: { id: branchId, tenantId } });
+    const bounds = monthBoundsInTz(period, branch.timezone);
+    const logs = await this.prisma.attendanceLog.findMany({
+      where: { tenantId, branchId, employeeId, punchedAt: { gte: bounds.from, lt: bounds.nextDay } },
+      orderBy: { punchedAt: 'asc' },
+    });
+    const rule = await this.payRule(tenantId);
+    let workHours = 0;
+    let overtimeHours = 0;
+    let lateMinutes = 0;
+    let shiftCount = 0;
+    for (const pair of pairAttendanceDays(logs, branch.timezone)) {
+      if (!pair.workDate.startsWith(period)) continue;
+      const roster = await this.prisma.rosterAssignment.findFirst({
+        where: { tenantId, employeeId, workDate: new Date(pair.workDate) },
+        include: { shiftTemplate: true },
+      });
+      const analyzed = analyzeShiftAttendance({
+        checkIn: timeLabelInTz(pair.inn.punchedAt, branch.timezone),
+        checkOut: timeLabelInTz(pair.out.punchedAt, branch.timezone),
+        shiftStart: roster?.shiftTemplate.startTime ?? '08:00',
+        shiftEnd: roster?.shiftTemplate.endTime ?? '17:00',
+        breakMinutes: roster?.shiftTemplate.breakMinutes ?? 0,
+        lateGraceMinutes: rule.lateGraceMinutes,
+        latePenaltyPerMin: toNumber(rule.latePenaltyPerMin),
+        latePenaltyMax: toNumber(rule.latePenaltyMax),
+      });
+      workHours += analyzed.workedHours;
+      overtimeHours += analyzed.overtimeHours;
+      lateMinutes += analyzed.lateMinutes;
+      shiftCount += 1;
+    }
+    const profile = await this.prisma.employeeProfile.findUnique({ where: { employeeId } });
+    if (!profile) return 0;
+    const [year, month] = period.split('-').map(Number);
+    const paid = computeLinePay({
+      payType: profile.payType,
+      hourlyRate: toNumber(profile.hourlyRate),
+      shiftRate: toNumber(profile.shiftRate),
+      monthlyRate: toNumber(profile.monthlyRate),
+      workHours,
+      shiftCount,
+      overtimeHours,
+      overtimeMultiplier: toNumber(rule.overtimeMultiplier),
+      allowance: toNumber(profile.allowance),
+      bonus: 0,
+      penalty: Math.min(lateMinutes * toNumber(rule.latePenaltyPerMin), toNumber(rule.latePenaltyMax)),
+      advance: 0,
+      year,
+      month,
+      standardHours: this.standardHoursFor(rule, year, month),
+    });
+    return paid.laborCost;
   }
 
   async generateTimesheet(user: AuthUser, dto: { branchId: string; period: string }) {
@@ -766,12 +859,19 @@ export class HrmService {
   async updateTimesheet(
     user: AuthUser,
     id: string,
-    dto?: { lines?: Array<{ employeeId: string; workHours?: number; shiftCount?: number; overtimeHours?: number }> },
+    dto?: { reason?: string; lines?: Array<{ employeeId: string; workHours?: number; shiftCount?: number; overtimeHours?: number }> },
   ) {
     const row = await this.prisma.timesheet.findFirst({ where: { id, tenantId: user.tenantId }, include: { lines: true } });
     if (!row) throw new NotFoundException('Không tìm thấy bảng công');
     assertBranchAccess(user, row.branchId);
     if (row.status === 'APPROVED') throw new BadRequestException('Bảng công đã duyệt không được sửa');
+    if (!dto?.reason?.trim()) throw new BadRequestException('Sửa bảng công nháp bắt buộc có lý do');
+    const before = row.lines.map((l) => ({
+      employeeId: l.employeeId,
+      workHours: toNumber(l.workHours),
+      shiftCount: l.shiftCount,
+      overtimeHours: toNumber(l.overtimeHours),
+    }));
     if (dto?.lines?.length) {
       for (const line of dto.lines) {
         if (line.workHours != null && line.workHours < 0) throw new BadRequestException('Giờ công không hợp lệ');
@@ -792,6 +892,16 @@ export class HrmService {
       action: 'HRM_TIMESHEET_PATCH',
       entityType: 'Timesheet',
       entityId: id,
+      beforeJson: { lines: before, reason: dto.reason },
+      afterJson: {
+        reason: dto.reason,
+        lines: (await this.prisma.timesheetLine.findMany({ where: { timesheetId: id } })).map((l) => ({
+          employeeId: l.employeeId,
+          workHours: toNumber(l.workHours),
+          shiftCount: l.shiftCount,
+          overtimeHours: toNumber(l.overtimeHours),
+        })),
+      },
     });
     return this.prisma.timesheet.findFirstOrThrow({ where: { id }, include: { lines: true } });
   }
@@ -811,6 +921,7 @@ export class HrmService {
     await this.assertTenantBranch(user, dto.branchId);
     if (!(dto.amount > 0)) throw new BadRequestException('Số tiền tạm ứng phải dương');
     if (!/^\d{4}-\d{2}$/.test(dto.period)) throw new BadRequestException('Kỳ phải dạng YYYY-MM');
+    if (!dto.idempotencyKey) throw new BadRequestException('Thiếu idempotencyKey');
     const emp = await this.prisma.employee.findFirst({
       where: {
         id: dto.employeeId,
@@ -941,7 +1052,7 @@ export class HrmService {
         advance,
         year,
         month,
-        standardHours: expectedStandardHoursInMonth(year, month),
+        standardHours: this.standardHoursFor(rule, year, month),
       });
       lines.push({
         tenantId: user.tenantId,
@@ -1024,6 +1135,7 @@ export class HrmService {
     this.assertSalaryView(user);
     const row = await this.prisma.payrollRun.findFirst({ where: { id, tenantId: user.tenantId } });
     if (!row) throw new NotFoundException('Không tìm thấy bảng lương');
+    await this.assertTenantBranch(user, row.branchId);
     if (row.status === 'LOCKED') throw new BadRequestException('Bảng lương đã chốt');
     return this.prisma.payrollRun.update({ where: { id }, data: { status: 'SUBMITTED' }, include: { lines: true } });
   }
@@ -1032,6 +1144,7 @@ export class HrmService {
     if (user.roleCode !== 'OWNER') throw new ForbiddenException('Chỉ chủ quán được chốt lương');
     const row = await this.prisma.payrollRun.findFirst({ where: { id, tenantId: user.tenantId }, include: { lines: true } });
     if (!row) throw new NotFoundException('Không tìm thấy bảng lương');
+    await this.assertTenantBranch(user, row.branchId);
     if (row.status === 'LOCKED') return row;
     const locked = await this.prisma.payrollRun.update({
       where: { id },
@@ -1167,6 +1280,7 @@ export class HrmService {
   async updatePayroll(user: AuthUser, id: string, dto?: { bonuses?: Array<{ employeeId: string; amount: number }> }) {
     const row = await this.prisma.payrollRun.findFirst({ where: { id, tenantId: user.tenantId }, include: { lines: true } });
     if (!row) throw new NotFoundException('Không tìm thấy bảng lương');
+    await this.assertTenantBranch(user, row.branchId);
     if (row.status === 'LOCKED') throw new BadRequestException('Bảng lương đã chốt không được sửa');
     if (row.status !== 'DRAFT') throw new BadRequestException('Chỉ sửa bảng lương nháp');
     if (dto?.bonuses?.length) {
@@ -1196,6 +1310,7 @@ export class HrmService {
     this.assertSalaryView(user);
     const run = await this.prisma.payrollRun.findFirst({ where: { id: dto.payrollRunId, tenantId: user.tenantId } });
     if (!run) throw new NotFoundException('Không tìm thấy bảng lương');
+    await this.assertTenantBranch(user, run.branchId);
     if (run.status !== 'LOCKED') throw new BadRequestException('Chỉ điều chỉnh bảng lương đã chốt');
     if (!/^\d{4}-\d{2}$/.test(dto.period) || dto.period <= run.period) {
       throw new BadRequestException('Điều chỉnh sau chốt phải thuộc kỳ sau');
