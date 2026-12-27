@@ -1,6 +1,6 @@
-# FNBOSAI — Đợt 1 / Bước 1
+# FNBOSAI — Đợt 1 / Bước 2
 
-Nền tảng POS & quản trị chuỗi F&B Multi-Tenant SaaS. Bước này gồm nền tảng tenant, đăng nhập Web/PIN, RBAC và thực đơn Cafe/Trà sữa.
+Nền tảng POS & quản trị chuỗi F&B Multi-Tenant SaaS. Bước này gồm nền tảng tenant, thực đơn Cafe/Trà sữa, POS trả trước, thanh toán, ca/quỹ và in bill/tem ly.
 
 ## Cổng & cơ sở dữ liệu (độc lập)
 
@@ -8,9 +8,10 @@ Nền tảng POS & quản trị chuỗi F&B Multi-Tenant SaaS. Bước này gồ
 | --- | --- |
 | PostgreSQL 15 (`fnbosai_dev`) | host **5434** |
 | `fnb-api` | **4100** |
-| `fnb-web` | **3200** |
+| `fnb-web` | **3201** |
+| Print Bridge (local) | **4110** |
 
-Không dùng cổng 5432 / 5433 của dự án khác.
+Không dùng cổng 5432 / 5433 / 3200 của dự án khác.
 
 ## Chạy local
 
@@ -34,9 +35,11 @@ npm run start:dev --workspace=fnb-api
 npm run dev --workspace=fnb-web
 ```
 
-- Web Admin: http://localhost:3200/login  
-- POS PIN: http://localhost:3200/pos/pin  
+- Web Admin: http://localhost:3201/login  
+- POS PIN: http://localhost:3201/pos/pin  
+- POS bán hàng: http://localhost:3201/pos  
 - API health: http://localhost:4100/api/health  
+- Print Bridge simulator: http://localhost:4110/health
 
 ## Tài khoản seed (dev)
 
@@ -52,7 +55,9 @@ Mật khẩu web chung: `Owner@123`
 ```bash
 npm run build --workspace=fnb-api
 npm run build --workspace=fnb-web
+npm run build --workspace=print-bridge
 npx tsc --noEmit -p apps/fnb-api
 npx tsc --noEmit -p apps/fnb-web
+npx tsc --noEmit -p apps/print-bridge
 npm run test --workspace=fnb-api
 ```

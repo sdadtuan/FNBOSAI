@@ -25,3 +25,15 @@ export const POS_MENU_ROLES: RoleCode[] = [
   'CASHIER',
   'BARISTA',
 ];
+export const POS_SELL_ROLES: RoleCode[] = [
+  'OWNER',
+  'CHAIN_MANAGER',
+  'BRANCH_MANAGER',
+  'CASHIER',
+];
+export const SHIFT_APPROVE_ROLES: RoleCode[] = [
+  'OWNER',
+  'CHAIN_MANAGER',
+  'BRANCH_MANAGER',
+];
+export const CASHIER_DISCOUNT_LIMIT_PCT = 10;

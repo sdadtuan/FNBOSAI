@@ -19,6 +19,9 @@ export async function createApp(): Promise<INestApplication> {
   app.useGlobalPipes(
     new ValidationPipe({ whitelist: true, transform: true, forbidNonWhitelisted: false }),
   );
+  const { DecimalInterceptor } = await import('../src/common/decimal.interceptor');
+  app.useGlobalInterceptors(new DecimalInterceptor());
+  if (!process.env.PRINT_SIMULATOR) process.env.PRINT_SIMULATOR = '1';
   await app.init();
   return app;
 }

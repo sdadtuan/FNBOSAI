@@ -471,6 +471,9 @@ async function seedOneTenant(opts: {
 }
 
 async function main() {
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('Seed mẫu bị chặn trên production. Không tạo mật khẩu/PIN mẫu.');
+  }
   await seedOneTenant({
     code: 'CAFE_ALPHA',
     name: 'Cafe Alpha',

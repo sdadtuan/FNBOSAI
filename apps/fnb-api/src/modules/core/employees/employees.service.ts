@@ -74,8 +74,8 @@ export class EmployeesService {
   }
 
   async create(user: AuthUser, dto: CreateEmployeeDto) {
-    if (dto.roleCode === 'SUPER_ADMIN' && user.roleCode !== 'OWNER') {
-      throw new ForbiddenException('Không được tạo SUPER_ADMIN');
+    if (dto.roleCode === 'SUPER_ADMIN') {
+      throw new ForbiddenException('Tenant không được tự cấp quyền SUPER_ADMIN');
     }
     await this.assertBranches(user, dto.branchIds);
     const emp = await this.prisma.employee.create({
@@ -155,6 +155,9 @@ export class EmployeesService {
       where: { id, tenantId: user.tenantId },
     });
     if (!before) throw new NotFoundException('Không tìm thấy nhân viên');
+    if (dto.roleCode === 'SUPER_ADMIN') {
+      throw new ForbiddenException('Tenant không được tự cấp quyền SUPER_ADMIN');
+    }
     const emp = await this.prisma.employee.update({
       where: { id },
       data: { roleCode: dto.roleCode },

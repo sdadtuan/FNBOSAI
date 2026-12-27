@@ -1,0 +1,486 @@
+'use client';
+
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { api, clearSession, getUser, vnd } from '@/lib/api';
+import {
+  cacheMenu,
+  enqueueBill,
+  getDeviceId,
+  listQueue,
+  OfflineBill,
+  readCart,
+  readMenu,
+  removeQueued,
+  saveCart,
+} from '@/lib/offline';
+
+type Option = { id: string; name: string; priceDelta: number; isDefault: boolean };
+type Group = {
+  id: string;
+  name: string;
+  selectionType: 'SINGLE' | 'MULTI';
+  minSelect: number;
+  maxSelect: number;
+  isRequired: boolean;
+  options: Option[];
+};
+type Variant = { id: string; name: string; price: number; isDefault: boolean; isAvailable: boolean };
+type Item = {
+  id: string;
+  sku: string;
+  name: string;
+  isAvailable: boolean;
+  variants: Variant[];
+  optionGroups: Group[];
+};
+type Menu = { branch: { id: string; name: string }; categories: { id: string; name: string; items: Item[] }[] };
+type CartLine = {
+  key: string;
+  menuItemId: string;
+  variantId: string;
+  optionIds: string[];
+  qty: number;
+  name: string;
+  size: string;
+  optionLabel: string;
+  unitPrice: number;
+};
+type Shift = { id: string; status: string; openingCash: number };
+type Order = {
+  id: string;
+  orderNo: string;
+  status: string;
+  grandTotal: number;
+  orderType: string;
+  lines: { itemName: string; variantName: string; qty: number; lineTotal: number }[];
+};
+
+const DENOMS = [500000, 200000, 100000, 50000, 20000, 10000, 5000, 2000, 1000];
+
+export default function PosPage() {
+  const user = getUser();
+  const branchId = user?.branchId || user?.branchIds[0] || '';
+  const [menu, setMenu] = useState<Menu | null>(null);
+  const [catId, setCatId] = useState('');
+  const [cart, setCart] = useState<CartLine[]>([]);
+  const [orderType, setOrderType] = useState<'DINE_IN' | 'TAKEAWAY'>('TAKEAWAY');
+  const [shift, setShift] = useState<Shift | null>(null);
+  const [openingCash, setOpeningCash] = useState(500000);
+  const [msg, setMsg] = useState('');
+  const [online, setOnline] = useState(true);
+  const [pending, setPending] = useState(0);
+  const [picker, setPicker] = useState<Item | null>(null);
+  const [variantId, setVariantId] = useState('');
+  const [picked, setPicked] = useState<Record<string, string[]>>({});
+  const [payOpen, setPayOpen] = useState(false);
+  const [cashTendered, setCashTendered] = useState(0);
+  const [qrAmount, setQrAmount] = useState(0);
+  const [held, setHeld] = useState<Order[]>([]);
+  const [bills, setBills] = useState<Order[]>([]);
+  const [q, setQ] = useState('');
+  const [tab, setTab] = useState<'sell' | 'shift' | 'bills'>('sell');
+  const [counts, setCounts] = useState<Record<number, number>>({});
+  const [managerPin, setManagerPin] = useState('');
+  const deviceId = typeof window !== 'undefined' ? getDeviceId() : 'ssr';
+
+  const persistCart = useCallback(
+    async (next: CartLine[]) => {
+      setCart(next);
+      if (user) await saveCart(user.tenantId, branchId, deviceId, next);
+    },
+    [user, branchId, deviceId],
+  );
+
+  const refreshPending = useCallback(async () => {
+    if (!user) return;
+    const queue = await listQueue(user.tenantId, branchId, deviceId);
+    setPending(queue.length);
+  }, [user, branchId, deviceId]);
+
+  const syncQueue = useCallback(async () => {
+    if (!user || !navigator.onLine) return;
+    const queue = await listQueue(user.tenantId, branchId, deviceId);
+    for (const bill of queue) {
+      await api('/pos/orders/sync', { method: 'POST', body: JSON.stringify(bill) });
+      await removeQueued(user.tenantId, branchId, deviceId, bill.idempotencyKey);
+    }
+    await refreshPending();
+  }, [user, branchId, deviceId, refreshPending]);
+
+  useEffect(() => {
+    if (!user) {
+      window.location.href = '/pos/pin';
+      return;
+    }
+    const on = () => {
+      setOnline(true);
+      syncQueue().catch((e) => setMsg(e.message));
+    };
+    const off = () => setOnline(false);
+    setOnline(navigator.onLine);
+    window.addEventListener('online', on);
+    window.addEventListener('offline', off);
+    (async () => {
+      try {
+        const current = await api<Shift | null>(`/pos/shifts/current?branchId=${branchId}`);
+        setShift(current);
+        const data = await api<Menu>(`/pos/branches/${branchId}/menu`);
+        setMenu(data);
+        setCatId(data.categories[0]?.id ?? '');
+        await cacheMenu(user.tenantId, branchId, deviceId, data);
+      } catch {
+        const cached = await readMenu<Menu>(user.tenantId, branchId, deviceId);
+        if (cached) {
+          setMenu(cached);
+          setCatId(cached.categories[0]?.id ?? '');
+        }
+        setOnline(false);
+      }
+      const saved = await readCart<CartLine[]>(user.tenantId, branchId, deviceId);
+      if (saved) setCart(saved);
+      await refreshPending();
+    })();
+    return () => {
+      window.removeEventListener('online', on);
+      window.removeEventListener('offline', off);
+    };
+  }, [branchId, deviceId, refreshPending, syncQueue, user]);
+
+  const items = menu?.categories.find((c) => c.id === catId)?.items ?? [];
+  const subtotal = cart.reduce((s, l) => s + l.unitPrice * l.qty, 0);
+  const tax = Math.round(subtotal * 0.08);
+  const grand = Math.round((subtotal + tax) / 1000) * 1000;
+
+  function openPicker(item: Item) {
+    if (!item.isAvailable) return;
+    const variant = item.variants.find((v) => v.isDefault && v.isAvailable) ?? item.variants.find((v) => v.isAvailable);
+    const defaults: Record<string, string[]> = {};
+    for (const g of item.optionGroups) {
+      defaults[g.id] = g.options.filter((o) => o.isDefault).map((o) => o.id).slice(0, g.maxSelect);
+    }
+    setPicker(item);
+    setVariantId(variant?.id ?? '');
+    setPicked(defaults);
+  }
+
+  function addConfigured() {
+    if (!picker) return;
+    const started = performance.now();
+    const variant = picker.variants.find((v) => v.id === variantId);
+    const optionIds = Object.values(picked).flat();
+    const optionDelta = picker.optionGroups
+      .flatMap((g) => g.options)
+      .filter((o) => optionIds.includes(o.id))
+      .reduce((s, o) => s + o.priceDelta, 0);
+    const labels = picker.optionGroups
+      .flatMap((g) => g.options.filter((o) => optionIds.includes(o.id)).map((o) => o.name))
+      .join(', ');
+    const line: CartLine = {
+      key: crypto.randomUUID(),
+      menuItemId: picker.id,
+      variantId: variant?.id ?? '',
+      optionIds,
+      qty: 1,
+      name: picker.name,
+      size: variant?.name ?? '',
+      optionLabel: labels,
+      unitPrice: (variant?.price ?? 0) + optionDelta,
+    };
+    persistCart([...cart, line]);
+    setPicker(null);
+    const elapsed = performance.now() - started;
+    if (elapsed > 100) setMsg(`Thêm món mất ${elapsed.toFixed(0)} ms`);
+  }
+
+  async function openShift() {
+    const row = await api<Shift>('/pos/shifts/open', {
+      method: 'POST',
+      body: JSON.stringify({ branchId, openingCash }),
+    });
+    setShift(row);
+    setMsg('Đã mở ca');
+  }
+
+  async function checkout(offlineCash = false) {
+    if (!user || !cart.length) return;
+    const clientOrderId = crypto.randomUUID();
+    const idempotencyKey = crypto.randomUUID();
+    const lines = cart.map((l) => ({
+      menuItemId: l.menuItemId,
+      variantId: l.variantId,
+      optionIds: l.optionIds,
+      qty: l.qty,
+      name: l.name,
+      unitPrice: l.unitPrice,
+    }));
+    if (!online || offlineCash) {
+      const bill: OfflineBill = {
+        idempotencyKey,
+        clientOrderId,
+        branchId,
+        orderType,
+        lines,
+        clientGrandTotal: grand,
+        payments: [{ method: 'CASH', amount: grand, tendered: cashTendered || grand }],
+        createdAt: new Date().toISOString(),
+      };
+      await enqueueBill(user.tenantId, branchId, deviceId, bill);
+      await persistCart([]);
+      setPayOpen(false);
+      await refreshPending();
+      setMsg('Đã lưu bill offline. Sẽ đồng bộ khi có mạng.');
+      return;
+    }
+    const order = await api<Order>('/pos/orders', {
+      method: 'POST',
+      body: JSON.stringify({
+        branchId,
+        orderType,
+        clientOrderId,
+        idempotencyKey,
+        lines: lines.map(({ name: _n, unitPrice: _p, ...rest }) => rest),
+      }),
+    });
+    const payments = [];
+    if (qrAmount > 0) payments.push({ method: 'BANK_QR', amount: qrAmount, referenceNo: 'MANUAL' });
+    const cashPart = grand - qrAmount;
+    if (cashPart > 0) payments.push({ method: 'CASH', amount: cashPart, tendered: cashTendered || cashPart });
+    const paid = await api<Order>(`/pos/orders/${order.id}/pay`, {
+      method: 'POST',
+      body: JSON.stringify({ idempotencyKey: crypto.randomUUID(), payments, clientGrandTotal: grand }),
+    });
+    await persistCart([]);
+    setPayOpen(false);
+    setMsg(`Đã thanh toán ${paid.orderNo}`);
+  }
+
+  async function holdCart() {
+    if (!cart.length) return;
+    const order = await api<Order>('/pos/orders', {
+      method: 'POST',
+      body: JSON.stringify({
+        branchId,
+        orderType,
+        clientOrderId: crypto.randomUUID(),
+        idempotencyKey: crypto.randomUUID(),
+        lines: cart.map((l) => ({
+          menuItemId: l.menuItemId,
+          variantId: l.variantId,
+          optionIds: l.optionIds,
+          qty: l.qty,
+        })),
+      }),
+    });
+    await api(`/pos/orders/${order.id}/hold`, { method: 'POST' });
+    await persistCart([]);
+    setMsg(`Đã treo ${order.orderNo}`);
+  }
+
+  async function loadHeld() {
+    const rows = await api<Order[]>(`/pos/orders?branchId=${branchId}&status=HELD`);
+    setHeld(rows);
+  }
+
+  async function recall(id: string) {
+    await api(`/pos/orders/${id}/recall`, { method: 'POST' });
+    setMsg('Đã gọi lại đơn treo');
+    await loadHeld();
+  }
+
+  async function searchBills() {
+    const rows = await api<Order[]>(`/pos/orders?branchId=${branchId}&q=${encodeURIComponent(q)}`);
+    setBills(rows);
+  }
+
+  async function closeShift() {
+    if (!shift) return;
+    await syncQueue();
+    const payload = {
+      counts: DENOMS.map((d) => ({ denomination: d, quantity: counts[d] || 0 })),
+      pendingOfflineCount: pending,
+      managerPin: managerPin || undefined,
+    };
+    await api(`/pos/shifts/${shift.id}/close`, { method: 'POST', body: JSON.stringify(payload) });
+    setShift(null);
+    setMsg('Đã đóng ca');
+  }
+
+  const change = Math.max(0, (cashTendered || 0) - (grand - qrAmount));
+
+  if (!user) return null;
+
+  if (!shift) {
+    return (
+      <main className="min-h-screen p-6 grid place-items-center" style={{ background: 'var(--bg)' }}>
+        <div className="card w-full max-w-lg p-8">
+          <h1 className="text-3xl font-extrabold">Mở ca bán hàng</h1>
+          <p className="mt-2" style={{ color: 'var(--text-2)' }}>{user.fullName} · {menu?.branch.name}</p>
+          <label className="block mt-6 font-bold">Tiền đầu ca</label>
+          <input className="input mt-2" type="number" value={openingCash} onChange={(e) => setOpeningCash(Number(e.target.value))} />
+          <button className="btn btn-primary w-full mt-6" onClick={() => openShift().catch((e) => setMsg(e.message))}>Mở ca</button>
+          <p className="mt-3 font-bold">{msg}</p>
+        </div>
+      </main>
+    );
+  }
+
+  return (
+    <main className="min-h-screen p-4" style={{ background: 'var(--bg)' }}>
+      <header className="flex flex-wrap gap-3 items-center justify-between mb-4">
+        <div>
+          <h1 className="text-2xl font-extrabold">POS {menu?.branch.name}</h1>
+          <p className="font-semibold" style={{ color: 'var(--text-2)' }}>
+            {user.fullName} · {online ? 'Online' : 'Offline'} · Chờ đồng bộ: {pending}
+          </p>
+        </div>
+        <div className="flex gap-2">
+          <button className="btn" onClick={() => setTab('sell')}>Bán hàng</button>
+          <button className="btn" onClick={() => { setTab('shift'); }}>Ca/Quỹ</button>
+          <button className="btn" onClick={() => { setTab('bills'); searchBills().catch(() => undefined); }}>Bill</button>
+          <button className="btn btn-ghost" onClick={() => { clearSession(); window.location.href = '/pos/pin'; }}>Khoá</button>
+        </div>
+      </header>
+      {msg && <div className="badge b-warn mb-3">{msg}</div>}
+
+      {tab === 'sell' && (
+        <div className="grid gap-4" style={{ gridTemplateColumns: '1.4fr 0.8fr' }}>
+          <section className="card p-4">
+            <div className="flex gap-2 flex-wrap mb-4">
+              {menu?.categories.map((c) => (
+                <button key={c.id} className={`btn ${catId === c.id ? 'btn-primary' : ''}`} onClick={() => setCatId(c.id)}>{c.name}</button>
+              ))}
+            </div>
+            <div className="grid gap-3" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(150px, 1fr))' }}>
+              {items.map((item) => (
+                <button
+                  key={item.id}
+                  className="rounded-[24px] p-4 text-left text-white min-h-[110px]"
+                  style={{ background: item.isAvailable ? 'var(--g-food)' : '#bbb' }}
+                  onClick={() => openPicker(item)}
+                >
+                  <div className="font-extrabold text-lg">{item.name}</div>
+                  <div className="text-sm mt-2">{item.isAvailable ? vnd(item.variants.find((v) => v.isDefault)?.price ?? 0) : 'Tạm hết'}</div>
+                </button>
+              ))}
+            </div>
+          </section>
+          <aside className="card p-4">
+            <div className="flex gap-2 mb-3">
+              <button className={`btn ${orderType === 'TAKEAWAY' ? 'btn-primary' : ''}`} onClick={() => setOrderType('TAKEAWAY')}>Mang đi</button>
+              <button className={`btn ${orderType === 'DINE_IN' ? 'btn-primary' : ''}`} onClick={() => setOrderType('DINE_IN')}>Tại chỗ</button>
+            </div>
+            {cart.map((l) => (
+              <div key={l.key} className="flex justify-between py-2 border-b" style={{ borderColor: 'var(--border)' }}>
+                <div>
+                  <div className="font-extrabold">{l.name} {l.size}</div>
+                  <div className="text-xs" style={{ color: 'var(--text-3)' }}>{l.optionLabel}</div>
+                </div>
+                <div className="font-bold">{vnd(l.unitPrice * l.qty)}</div>
+              </div>
+            ))}
+            <div className="mt-4 font-extrabold text-xl">Tạm tính {vnd(grand)}</div>
+            <div className="grid grid-cols-2 gap-2 mt-4">
+              <button className="btn" onClick={() => holdCart().catch((e) => setMsg(e.message))}>Treo đơn</button>
+              <button className="btn" onClick={() => loadHeld().catch((e) => setMsg(e.message))}>Đơn treo</button>
+              <button className="btn btn-primary col-span-2" onClick={() => { setCashTendered(grand); setQrAmount(0); setPayOpen(true); }}>Thanh toán</button>
+            </div>
+            {held.map((h) => (
+              <button key={h.id} className="btn w-full mt-2" onClick={() => recall(h.id)}>{h.orderNo}</button>
+            ))}
+          </aside>
+        </div>
+      )}
+
+      {tab === 'shift' && (
+        <section className="card p-6 max-w-2xl">
+          <h2 className="text-2xl font-extrabold">Đóng ca</h2>
+          <p className="mt-1">Bill chờ đồng bộ: {pending}</p>
+          <div className="grid grid-cols-3 gap-2 mt-4">
+            {DENOMS.map((d) => (
+              <label key={d} className="font-bold">
+                {vnd(d)}
+                <input className="input mt-1" type="number" value={counts[d] || 0} onChange={(e) => setCounts({ ...counts, [d]: Number(e.target.value) })} />
+              </label>
+            ))}
+          </div>
+          <input className="input mt-4" placeholder="PIN quản lý nếu lệch quỹ" value={managerPin} onChange={(e) => setManagerPin(e.target.value)} />
+          <button className="btn btn-primary mt-4" onClick={() => closeShift().catch((e) => setMsg(e.message))}>Đóng ca</button>
+        </section>
+      )}
+
+      {tab === 'bills' && (
+        <section className="card p-6">
+          <div className="flex gap-2">
+            <input className="input" placeholder="Tìm số bill" value={q} onChange={(e) => setQ(e.target.value)} />
+            <button className="btn btn-primary" onClick={() => searchBills().catch((e) => setMsg(e.message))}>Tìm</button>
+          </div>
+          {bills.map((b) => (
+            <div key={b.id} className="py-3 border-b" style={{ borderColor: 'var(--border)' }}>
+              <div className="font-extrabold">{b.orderNo} · {b.status} · {vnd(b.grandTotal)}</div>
+            </div>
+          ))}
+        </section>
+      )}
+
+      {picker && (
+        <div className="fixed inset-0 bg-black/40 grid place-items-center p-4">
+          <div className="card p-6 w-full max-w-lg">
+            <h3 className="text-2xl font-extrabold">{picker.name}</h3>
+            <div className="flex gap-2 mt-3">
+              {picker.variants.map((v) => (
+                <button key={v.id} className={`btn ${variantId === v.id ? 'btn-primary' : ''}`} disabled={!v.isAvailable} onClick={() => setVariantId(v.id)}>
+                  {v.name} · {vnd(v.price)}
+                </button>
+              ))}
+            </div>
+            {picker.optionGroups.map((g) => (
+              <div key={g.id} className="mt-3">
+                <div className="font-bold">{g.name}</div>
+                <div className="flex flex-wrap gap-2 mt-1">
+                  {g.options.map((o) => {
+                    const on = (picked[g.id] || []).includes(o.id);
+                    return (
+                      <button
+                        key={o.id}
+                        className={`btn ${on ? 'btn-primary' : ''}`}
+                        onClick={() => {
+                          const cur = picked[g.id] || [];
+                          const next = g.selectionType === 'SINGLE' ? [o.id] : on ? cur.filter((id) => id !== o.id) : [...cur, o.id].slice(0, g.maxSelect);
+                          setPicked({ ...picked, [g.id]: next });
+                        }}
+                      >
+                        {o.name}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+            <div className="flex gap-2 mt-5">
+              <button className="btn" onClick={() => setPicker(null)}>Huỷ</button>
+              <button className="btn btn-primary" onClick={addConfigured}>Thêm vào giỏ</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {payOpen && (
+        <div className="fixed inset-0 bg-black/40 grid place-items-center p-4">
+          <div className="card p-6 w-full max-w-lg">
+            <h3 className="text-2xl font-extrabold">Thanh toán {vnd(grand)}</h3>
+            <label className="block mt-3 font-bold">Tiền mặt khách đưa</label>
+            <input className="input mt-1" type="number" value={cashTendered} onChange={(e) => setCashTendered(Number(e.target.value))} />
+            <label className="block mt-3 font-bold">Chuyển khoản / VietQR</label>
+            <input className="input mt-1" type="number" value={qrAmount} onChange={(e) => setQrAmount(Number(e.target.value))} />
+            {qrAmount > 0 && <p className="mt-2 font-bold">Mã VietQR: FNBOSAI {vnd(qrAmount)} — thu ngân xác nhận thủ công</p>}
+            <p className="mt-2 font-extrabold">Tiền thừa: {vnd(change)}</p>
+            <div className="flex gap-2 mt-4">
+              <button className="btn" onClick={() => setPayOpen(false)}>Huỷ</button>
+              <button className="btn btn-primary" onClick={() => checkout(!online).catch((e) => setMsg(e.message))}>Xác nhận</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </main>
+  );
+}

@@ -225,6 +225,12 @@ export class MenuService {
       }
     }
     if (dto.optionGroupIds) {
+      const groups = await this.prisma.optionGroup.findMany({
+        where: { tenantId: user.tenantId, id: { in: dto.optionGroupIds } },
+      });
+      if (groups.length !== dto.optionGroupIds.length) {
+        throw new BadRequestException('Nhóm tuỳ chọn không thuộc tenant');
+      }
       await this.prisma.menuItemOptionGroup.deleteMany({
         where: { tenantId: user.tenantId, menuItemId: id },
       });

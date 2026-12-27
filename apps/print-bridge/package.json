@@ -1,0 +1,17 @@
+{
+  "name": "print-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "main": "dist/main.js",
+  "scripts": {
+    "build": "tsc",
+    "tsc": "tsc --noEmit",
+    "start": "electron dist/main.js",
+    "start:sim": "node dist/simulator.js"
+  },
+  "devDependencies": {
+    "@types/node": "^24.5.2",
+    "electron": "^37.2.0",
+    "typescript": "^5.9.2"
+  }
+}

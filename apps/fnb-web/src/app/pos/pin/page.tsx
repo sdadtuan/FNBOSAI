@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useMemo, useState } from 'react';
+import { useRouter } from 'next/navigation';
 import { api, setSession, SessionUser } from '@/lib/api';
 
 type PinContext = {
@@ -16,6 +17,7 @@ type PinContext = {
 };
 
 export default function PinPage() {
+  const router = useRouter();
   const [tenantCode, setTenantCode] = useState('CAFE_ALPHA');
   const [ctx, setCtx] = useState<PinContext | null>(null);
   const [branchId, setBranchId] = useState('');
@@ -70,10 +72,11 @@ export default function PinPage() {
         method: 'POST',
         body: JSON.stringify({ tenantCode, branchId, employeeId, pin }),
       });
-      setSession(res.accessToken, res.user);
+      setSession(res.accessToken, { ...res.user, branchId: branchId } as SessionUser);
       setOk(true);
-      setMsg(`Xin chào ${res.user.fullName}! Đăng nhập POS thành công.`);
+      setMsg(`Xin chào ${res.user.fullName}! Đang vào POS...`);
       setPin('');
+      router.push('/pos');
     } catch (err) {
       setMsg(err instanceof Error ? err.message : 'PIN không đúng');
       setPin('');

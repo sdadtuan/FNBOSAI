@@ -53,7 +53,7 @@
 | --- | --- | --- |
 | Repository | `sdadtuan/FNBOSAI` | Repo RNOSAI, repo PTTSHOP |
 | Cơ sở dữ liệu | PostgreSQL riêng: dev port host `5434`, production `fnb_prod` | `rnosaidb` (port 5433), `pttshop_prod` (port 5432) |
-| Dịch vụ & cổng | `fnb-api` port `4100`, `fnb-web` port `3200`, Print Bridge | `ptt-crm-api` và các dịch vụ RNOSAI (`rs.pttads.vn`), PTTSHOP (`pttshop.vn`) |
+| Dịch vụ & cổng | `fnb-api` port `4100`, `fnb-web` port `3201`, Print Bridge | `ptt-crm-api` và các dịch vụ RNOSAI (`rs.pttads.vn`), PTTSHOP (`pttshop.vn`) |
 | Mã nguồn | Dựng mới 100% trong FNBOSAI, không copy nguyên RNOSAI | Chỉ mượn có chọn lọc khung `ops-desktop` (Print Bridge) và `mobile-shell` (Mobile App, Đợt 4) |
 | Tích hợp | Đợt 3: Webhook/API có xác thực qua `outbox_events` sang `rs.pttads.vn` (FN-2008) | Không truy cập trực tiếp database của nhau |
 
@@ -135,7 +135,7 @@
 | Database / Prisma | Khởi tạo `schema.prisma`: `tenants`, `branches`, `employees`, `employee_branches`, `roles`, `role_permissions`, `audit_logs` (append-only); `categories`, `menu_items`, `item_variants`, `option_groups`, `options`, `menu_item_option_groups`, `branch_item_prices`, `printers`, `reason_codes`, `branch_settings` (VAT, phí dịch vụ, làm tròn, giờ cắt ngày). Mọi bảng nghiệp vụ có `tenant_id NOT NULL` + index bắt đầu bằng `tenant_id`. Migration SQL đầu tiên; seed idempotent 2 tenant `CAFE_ALPHA`, `TEA_BETA`. |
 | Backend (`fnb-api`) | NestJS + Prisma; `POST /api/auth/login` (email + mật khẩu, JWT chứa `sub`, `tenantId`, `roleCode`, `branchIds`); `POST /api/auth/pin-login` (tenantCode + branchId + PIN, sai 5 lần → khoá 15 phút, ghi audit, đăng nhập đúng reset bộ đếm); `TenantGuard` + `@CurrentTenant()` + RBAC guard; CRUD Branches, Employees (đổi role, reset PIN, mở khoá PIN), Categories, MenuItems (kèm Variants + OptionGroups), OptionGroups/Options, BranchItemPrices, Printers; `GET /api/pos/branches/:branchId/menu`; `AuditService` chỉ ghi thêm; validation `class-validator`; tiền dùng kiểu chính xác (Decimal/integer VND). |
 | Frontend (`fnb-web`) | `/login` đăng nhập Web Admin; `/pos/pin` bàn phím PIN (mã thương hiệu, chi nhánh, PIN, thông báo khoá); `/admin` sidebar 5 màn hình: Chi nhánh, Nhân viên & Phân quyền/PIN, Thực đơn & Size (kèm ghi đè giá/tạm hết theo chi nhánh), Tuỳ chọn Đường/Đá/Topping, Máy in Quầy/Bar/Tem ly. Giao diện tiếng Việt. |
-| Print Bridge / Hạ tầng | `docker-compose.yml` PostgreSQL 15 port host `5434`, có healthcheck; API `4100`, Web `3200`; `.env.example` cho 2 app; `README.md` hướng dẫn chạy local; khai báo danh mục máy in (chưa cần in thật). |
+| Print Bridge / Hạ tầng | `docker-compose.yml` PostgreSQL 15 port host `5434`, có healthcheck; API `4100`, Web `3201`; `.env.example` cho 2 app; `README.md` hướng dẫn chạy local; khai báo danh mục máy in (chưa cần in thật). |
 | Phụ thuộc | Repo `sdadtuan/FNBOSAI` (đang trống); SPEC v1.1 đặt tại `docs/`. |
 | Đầu ra | Monorepo chạy được local; schema + migration + seed; 5 màn hình admin; API menu POS; bộ test Bước 1; báo cáo cuối bước. |
 
@@ -147,7 +147,7 @@
 | 2 | Cô lập đa tenant | JWT `CAFE_ALPHA` không đọc/sửa/xoá được chi nhánh, món, nhân viên của `TEA_BETA` (403/404). |
 | 3 | API menu POS | Trả đúng giá ghi đè theo chi nhánh, đủ Size S/M/L và nhóm Đường/Đá/Topping; món tạm hết được đánh dấu. |
 | 4 | Phạm vi chi nhánh | BRANCH_MANAGER/CASHIER không thao tác chi nhánh không được gán (BR-17). |
-| 5 | Chất lượng mã | `npm run build`, `tsc --noEmit` xanh 100% cho `fnb-api` và `fnb-web`; cổng 5434/4100/3200, không kết nối DB dự án khác. |
+| 5 | Chất lượng mã | `npm run build`, `tsc --noEmit` xanh 100% cho `fnb-api` và `fnb-web`; cổng 5434/4100/3201, không kết nối DB dự án khác. |
 
 #### Bước 2 — POS trả trước + Thanh toán + Ca/Quỹ + In Bill/Tem ly
 
@@ -511,7 +511,7 @@
 | Mục đích | Cursor code, chạy test từng bước | Kiểm thử tích hợp, UAT, demo cho quán Pilot | Vận hành thật, khách hàng SaaS |
 | Tên miền | `localhost` | `staging-pos.pttads.vn` | `pos.pttads.vn` |
 | Cơ sở dữ liệu | PostgreSQL 15 trong Docker, port host **5434** (`fnbosai_dev`) | DB staging riêng của FNBOSAI | DB **`fnb_prod`** riêng |
-| Cổng dịch vụ | API **4100**, Web **3200** | Cổng nội bộ riêng, qua reverse proxy HTTPS | Cổng nội bộ riêng, qua reverse proxy HTTPS |
+| Cổng dịch vụ | API **4100**, Web **3201** | Cổng nội bộ riêng, qua reverse proxy HTTPS | Cổng nội bộ riêng, qua reverse proxy HTTPS |
 | Dữ liệu | Seed 2 tenant `CAFE_ALPHA`, `TEA_BETA` | Dữ liệu mẫu + dữ liệu thử Pilot (không dùng dữ liệu thật của khách nếu chưa đồng ý) | Dữ liệu thật của tenant |
 | Cấm | Không kết nối `rnosaidb:5433`, `pttshop_prod:5432` | Như Local Dev | Như Local Dev; không dùng chung biến môi trường với RNOSAI/PTTSHOP |
 | Điều kiện deploy | — | Chỉ khi có "OK deploy" | Chỉ khi Staging đạt và có "OK deploy" cho production |
@@ -631,7 +631,7 @@ Mỗi ngày Pilot ghi nhật ký: số bill, doanh thu, lệch quỹ, lệch t�
 | 4 | Trùng bill/thanh toán khi đồng bộ lại | Cao | Doanh thu và tồn kho sai | Bill trùng số tiền/giờ; kho bị trừ hai lần | `idempotency_key` bắt buộc; test gửi lại nhiều lần; ràng buộc duy nhất ở DB. |
 | 5 | Lỗi máy in Bill/Tem ly | Trung bình | Chậm pha chế, khách chờ | Hàng đợi in kẹt, tem thiếu thông tin | Hàng đợi in + in lại; máy in dự phòng; kiểm tra máy in trong Ngày 1–3 Pilot. |
 | 6 | Migration làm hỏng dữ liệu production | Cao | Mất/sai dữ liệu, dừng dịch vụ | Migration lỗi, báo cáo lệch sau deploy | `pg_dump` trước migration; thử migration trên Staging; rollback < 10 phút. |
-| 7 | Vô tình đụng DB/cổng của RNOSAI hoặc PTTSHOP | Cao | Ảnh hưởng hệ thống đang chạy | Kết nối tới 5432/5433; thay đổi file ngoài FNBOSAI | Cố định cổng 5434/4100/3200; checklist môi trường; review cấu hình trước deploy. |
+| 7 | Vô tình đụng DB/cổng của RNOSAI hoặc PTTSHOP | Cao | Ảnh hưởng hệ thống đang chạy | Kết nối tới 5432/5433; thay đổi file ngoài FNBOSAI | Cố định cổng 5434/4100/3201; checklist môi trường; review cấu hình trước deploy. |
 | 8 | Chi phí AI vượt ngân sách hoặc AI bịa số liệu | Trung bình | Lỗ chi phí AI, quyết định sai của chủ quán | Chi phí AI tăng nhanh; số AI nêu khác báo cáo | `FNB_AI_API_KEY` riêng, hard cap theo gói, cảnh báo 50/80/100%, fallback (BR-25); benchmark 0 bịa số, câu trả lời kèm nguồn (BR-23). |
 | 9 | Chậm chốt nhà cung cấp HĐĐT hoặc hình thức tích hợp sàn | Trung bình | Trễ Đợt 3/Đợt 4 | Đến đầu Bước 10/12 vẫn chưa chốt | Đưa vào danh sách quyết định cần chốt trước mỗi Đợt; làm lớp adapter để đổi nhà cung cấp ít ảnh hưởng. |
 | 10 | Nhân viên quán khó dùng, dữ liệu menu/BOM nhập thiếu khi Pilot | Trung bình | Pilot kéo dài, đánh giá sai | Nhiều bill sửa/huỷ, thao tác chậm > 15 giây | Đào tạo Ngày 1–3; POS ≤ 3 chạm; chạy song song Ngày 4–6; thu thập phản hồi hằng ngày. |
@@ -673,7 +673,7 @@ Ký hiệu: **R** = Thực hiện, **A** = Chịu trách nhiệm cuối cùng/du
 | # | Việc cần làm | Người thực hiện | Kết quả |
 | --- | --- | --- | --- |
 | 1 | Đặt `SPEC-FNBOSAI-v1.1.md` và `PLAN-FNBOSAI-v1.1.md` vào thư mục `docs/` của repo `FNBOSAI` trên máy anh. | Anh Tuấn | Cursor đọc được chuẩn SPEC + kế hoạch. |
-| 2 | Mở thư mục `FNBOSAI` trong Cursor, dán **Prompt Bước 1** (nền tảng SaaS + Menu) với quy tắc: không đọc/in `.env*`, nhánh `feat/phase1-step1-foundation-menu`, không push/deploy, cổng 5434/4100/3200. | Anh Tuấn | Cursor bắt đầu Bước 1 trên nhánh riêng. |
+| 2 | Mở thư mục `FNBOSAI` trong Cursor, dán **Prompt Bước 1** (nền tảng SaaS + Menu) với quy tắc: không đọc/in `.env*`, nhánh `feat/phase1-step1-foundation-menu`, không push/deploy, cổng 5434/4100/3201. | Anh Tuấn | Cursor bắt đầu Bước 1 trên nhánh riêng. |
 | 3 | Cursor khởi tạo monorepo `fnb-api`, `fnb-web`, `docker-compose.yml`, `.env.example`, `README.md`; chạy migration + seed 2 tenant. | Cursor | Nền tảng chạy local. |
 | 4 | Chạy build + test Bước 1 (khoá PIN, cô lập tenant, API menu POS); gửi báo cáo cuối bước. | Cursor | Báo cáo có số test pass/fail, `git status`, nhánh hiện tại. |
 | 5 | Anh Tuấn cùng em rà báo cáo Bước 1, đặc biệt cô lập tenant + schema, trước khi sang Bước 2. Chưa push/deploy khi chưa "OK deploy". | Anh Tuấn | Bước 1 được duyệt hoặc có danh sách sửa. |

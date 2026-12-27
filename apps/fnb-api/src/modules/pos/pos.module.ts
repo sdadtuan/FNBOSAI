@@ -9,6 +9,15 @@ import {
   PosMenuController,
   PrintersController,
 } from './menu/menu.controllers';
+import { PricingService } from './pricing/pricing.service';
+import { OrdersService } from './orders/orders.service';
+import { OrdersController } from './orders/orders.controller';
+import { ShiftsService } from './shifts/shifts.service';
+import { ShiftsController } from './shifts/shifts.controller';
+import { PrintService } from './print/print.service';
+import { PrintBridgeController, PrintJobsController } from './print/print.controller';
+import { DevicesController } from './devices/devices.controller';
+import { NoopPaymentPaidHook, PAYMENT_PAID_HOOK } from './payments/payment-hook';
 
 @Module({
   controllers: [
@@ -19,7 +28,19 @@ import {
     BranchItemPricesController,
     PrintersController,
     PosMenuController,
+    OrdersController,
+    ShiftsController,
+    PrintJobsController,
+    PrintBridgeController,
+    DevicesController,
   ],
-  providers: [MenuService],
+  providers: [
+    MenuService,
+    PricingService,
+    OrdersService,
+    ShiftsService,
+    PrintService,
+    { provide: PAYMENT_PAID_HOOK, useClass: NoopPaymentPaidHook },
+  ],
 })
 export class PosModule {}

@@ -116,7 +116,7 @@ Các câu hỏi mở của FRS v3.0 đã được trả lời: (a) trừ kho t�
 | --- | --- | --- |
 | `apps/fnb-api` | NestJS + TypeScript + Prisma ORM | API port **4100**, tiền tố `/api` |
 | `fnb_db` | PostgreSQL 15 trong `docker-compose.yml`, có healthcheck | Port host **5434** (tránh 5432, 5433) |
-| `apps/fnb-web` | Next.js (App Router) + TypeScript + Tailwind CSS | Web port **3200**; khu vực `/admin`, `/pos`, `/super-admin` |
+| `apps/fnb-web` | Next.js (App Router) + TypeScript + Tailwind CSS | Web port **3201**; khu vực `/admin`, `/pos`, `/super-admin` |
 | Print Bridge | Electron (LAN/USB), nền `ops-desktop` | Chạy tại máy quầy, nhận lệnh in Bill / Phiếu pha chế / Tem ly |
 | Hàng đợi nội bộ | Bảng `outbox_events` + worker trong fnb-api | Phát sự kiện nội bộ và webhook ra ngoài (Đợt 3) |
 | Lưu trữ cục bộ POS | IndexedDB trên trình duyệt | Giỏ hàng, hàng đợi bill offline, cache thực đơn |
@@ -227,7 +227,7 @@ Sự kiện được ghi vào `outbox_events` trong cùng transaction với nghi
 
 - Chỉ tạo/sửa `.env.example`; không đọc, không in, không commit `.env*` thật.
 - Mỗi bước làm trên nhánh riêng (ví dụ `feat/phase1-step1-foundation-menu`); không push, không deploy, không đụng `main` khi chưa có xác nhận "OK deploy".
-- Không dùng port/database của dự án khác: DB 5434, API 4100, Web 3200.
+- Không dùng port/database của dự án khác: DB 5434, API 4100, Web 3201.
 - Migration Prisma có tên rõ ràng; seed idempotent tạo 2 tenant mẫu `CAFE_ALPHA` và `TEA_BETA`.
 
 ### 2.10 Kiến trúc AI Agent hỗ trợ (phân hệ `ai-agent`, bổ sung v1.1)
@@ -979,7 +979,7 @@ Quy ước: các bảng AI đều có `tenant_id` và index bắt đầu bằng 
 
 | # | Tiêu chí | Cách kiểm tra | Đạt khi |
 | --- | --- | --- | --- |
-| 1 | Nền tảng chạy độc lập | Kiểm tra cổng và DB | DB 5434, API 4100, Web 3200; không kết nối rnosaidb/pttshop_prod. |
+| 1 | Nền tảng chạy độc lập | Kiểm tra cổng và DB | DB 5434, API 4100, Web 3201; không kết nối rnosaidb/pttshop_prod. |
 | 2 | Đăng nhập Web & PIN | Đăng nhập đúng/sai | Đăng nhập đúng vào đúng tenant; sai PIN 5 lần → khoá 15 phút, lần 6 dù đúng vẫn bị từ chối; có audit. |
 | 3 | Cô lập tenant | Dùng JWT `CAFE_ALPHA` đọc/sửa/xoá dữ liệu `TEA_BETA` | Trả 403/404; không lộ dữ liệu. |
 | 4 | Thực đơn Cafe/Trà sữa | Tạo món có Size S/M/L, mức đường, mức đá, topping | POS hiển thị đủ; giá theo chi nhánh được áp; món tạm hết bị chặn. |

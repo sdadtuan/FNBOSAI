@@ -1,4 +1,4 @@
-const API = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4100';
+const API = '';
 
 export type SessionUser = {
   id: string;
@@ -9,6 +9,7 @@ export type SessionUser = {
   tenantCode: string;
   tenantName: string;
   branchIds: string[];
+  branchId?: string;
 };
 
 export function getToken() {

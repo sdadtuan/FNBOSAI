@@ -70,6 +70,20 @@ model Tenant {
   printers             Printer[]
   reasonCodes          ReasonCode[]
   branchSettings       BranchSetting[]
+  devices              Device[]
+  shifts               Shift[]
+  cashMovements        CashMovement[]
+  cashCounts           CashCount[]
+  orders               Order[]
+  orderLines           OrderLine[]
+  orderLineOptions     OrderLineOption[]
+  payments             Payment[]
+  orderVoidsRefunds    OrderVoidRefund[]
+  idempotencyKeys      IdempotencyKey[]
+  printJobs            PrintJob[]
+  printTemplates       PrintTemplate[]
+  shiftAdjustments     ShiftAdjustment[]
+  offlinePriceMismatches OfflinePriceMismatch[]
 
   @@map("tenants")
 }
@@ -94,6 +108,12 @@ model Branch {
   branchItemPrices BranchItemPrice[]
   printers         Printer[]
   settings         BranchSetting[]
+  devices          Device[]
+  shifts           Shift[]
+  orders           Order[]
+  payments         Payment[]
+  printJobs        PrintJob[]
+  printTemplates   PrintTemplate[]
 
   @@unique([tenantId, code])
   @@index([tenantId])
@@ -118,6 +138,9 @@ model Employee {
   tenant           Tenant           @relation(fields: [tenantId], references: [id])
   employeeBranches EmployeeBranch[]
   auditLogs        AuditLog[]       @relation("AuditActor")
+  openedShifts     Shift[]          @relation("ShiftOpenedBy")
+  closedShifts     Shift[]          @relation("ShiftClosedBy")
+  createdOrders    Order[]          @relation("OrderCreatedBy")
 
   @@unique([tenantId, email])
   @@index([tenantId])
@@ -388,4 +411,365 @@ model BranchSetting {
   @@unique([tenantId, branchId])
   @@index([tenantId])
   @@map("branch_settings")
+}
+
+enum DeviceType {
+  POS
+  PRINT_BRIDGE
+}
+
+enum ShiftStatus {
+  OPEN
+  PENDING_APPROVAL
+  CLOSED
+}
+
+enum CashMovementType {
+  IN
+  OUT
+}
+
+enum OrderType {
+  DINE_IN
+  TAKEAWAY
+}
+
+enum OrderStatus {
+  OPEN
+  HELD
+  PAID
+  VOIDED
+  REFUNDED
+}
+
+enum PaymentMethod {
+  CASH
+  BANK_QR
+  CARD
+  WALLET
+}
+
+enum PaymentStatus {
+  PENDING
+  PAID
+  FAILED
+}
+
+enum VoidRefundType {
+  VOID
+  REFUND
+}
+
+enum PrintJobType {
+  RECEIPT
+  BAR
+  LABEL
+}
+
+enum PrintJobStatus {
+  QUEUED
+  PRINTING
+  DONE
+  FAILED
+}
+
+model Device {
+  id        String     @id @default(uuid())
+  tenantId  String     @map("tenant_id")
+  branchId  String     @map("branch_id")
+  name      String
+  type      DeviceType
+  tokenHash String     @map("token_hash")
+  isActive  Boolean    @default(true) @map("is_active")
+  createdAt DateTime   @default(now()) @map("created_at")
+  updatedAt DateTime   @updatedAt @map("updated_at")
+
+  tenant Tenant  @relation(fields: [tenantId], references: [id])
+  branch Branch  @relation(fields: [branchId], references: [id])
+  shifts Shift[]
+
+  @@index([tenantId])
+  @@index([tenantId, branchId])
+  @@map("devices")
+}
+
+model Shift {
+  id             String      @id @default(uuid())
+  tenantId       String      @map("tenant_id")
+  branchId       String      @map("branch_id")
+  deviceId       String?     @map("device_id")
+  openedById     String      @map("opened_by")
+  openedAt       DateTime    @default(now()) @map("opened_at")
+  openingCash    Decimal     @map("opening_cash") @db.Decimal(18, 0)
+  closedById     String?     @map("closed_by")
+  closedAt       DateTime?   @map("closed_at")
+  status         ShiftStatus @default(OPEN)
+  expectedCash   Decimal?    @map("expected_cash") @db.Decimal(18, 0)
+  countedCash    Decimal?    @map("counted_cash") @db.Decimal(18, 0)
+  difference     Decimal?    @db.Decimal(18, 0)
+  approvedById   String?     @map("approved_by")
+  createdAt      DateTime    @default(now()) @map("created_at")
+  updatedAt      DateTime    @updatedAt @map("updated_at")
+
+  tenant         Tenant            @relation(fields: [tenantId], references: [id])
+  branch         Branch            @relation(fields: [branchId], references: [id])
+  device         Device?           @relation(fields: [deviceId], references: [id])
+  openedBy       Employee          @relation("ShiftOpenedBy", fields: [openedById], references: [id])
+  closedBy       Employee?         @relation("ShiftClosedBy", fields: [closedById], references: [id])
+  cashMovements  CashMovement[]
+  cashCounts     CashCount[]
+  orders         Order[]
+  payments       Payment[]
+  adjustments    ShiftAdjustment[]
+
+  @@index([tenantId])
+  @@index([tenantId, branchId, status])
+  @@map("shifts")
+}
+
+model CashMovement {
+  id         String           @id @default(uuid())
+  tenantId   String           @map("tenant_id")
+  shiftId    String           @map("shift_id")
+  type       CashMovementType
+  amount     Decimal          @db.Decimal(18, 0)
+  reason     String
+  approvedBy String?          @map("approved_by")
+  createdAt  DateTime         @default(now()) @map("created_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+  shift  Shift  @relation(fields: [shiftId], references: [id])
+
+  @@index([tenantId])
+  @@index([tenantId, shiftId])
+  @@map("cash_movements")
+}
+
+model CashCount {
+  id           String  @id @default(uuid())
+  tenantId     String  @map("tenant_id")
+  shiftId      String  @map("shift_id")
+  denomination Int
+  quantity     Int
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+  shift  Shift  @relation(fields: [shiftId], references: [id])
+
+  @@index([tenantId])
+  @@index([tenantId, shiftId])
+  @@map("cash_counts")
+}
+
+model Order {
+  id               String      @id @default(uuid())
+  tenantId         String      @map("tenant_id")
+  branchId         String      @map("branch_id")
+  shiftId          String      @map("shift_id")
+  orderNo          String      @map("order_no")
+  clientOrderId    String      @map("client_order_id")
+  idempotencyKey   String      @map("idempotency_key")
+  orderType        OrderType   @map("order_type")
+  status           OrderStatus @default(OPEN)
+  subtotal         Decimal     @default(0) @db.Decimal(18, 0)
+  discountTotal    Decimal     @default(0) @map("discount_total") @db.Decimal(18, 0)
+  taxTotal         Decimal     @default(0) @map("tax_total") @db.Decimal(18, 0)
+  grandTotal       Decimal     @default(0) @map("grand_total") @db.Decimal(18, 0)
+  discountReason   String?     @map("discount_reason")
+  discountApprovedBy String?   @map("discount_approved_by")
+  paidAt           DateTime?   @map("paid_at")
+  createdById      String      @map("created_by")
+  createdAt        DateTime    @default(now()) @map("created_at")
+  updatedAt        DateTime    @updatedAt @map("updated_at")
+
+  tenant      Tenant            @relation(fields: [tenantId], references: [id])
+  branch      Branch            @relation(fields: [branchId], references: [id])
+  shift       Shift             @relation(fields: [shiftId], references: [id])
+  createdBy   Employee          @relation("OrderCreatedBy", fields: [createdById], references: [id])
+  lines       OrderLine[]
+  payments    Payment[]
+  voids       OrderVoidRefund[]
+  printJobs   PrintJob[]
+  mismatches  OfflinePriceMismatch[]
+
+  @@unique([tenantId, clientOrderId])
+  @@unique([tenantId, idempotencyKey])
+  @@unique([tenantId, orderNo])
+  @@index([tenantId])
+  @@index([tenantId, branchId, createdAt])
+  @@index([tenantId, shiftId, status])
+  @@map("orders")
+}
+
+model OrderLine {
+  id           String   @id @default(uuid())
+  tenantId     String   @map("tenant_id")
+  orderId      String   @map("order_id")
+  menuItemId   String   @map("menu_item_id")
+  variantId    String?  @map("variant_id")
+  itemName     String   @map("item_name")
+  variantName  String?  @map("variant_name")
+  qty          Int
+  unitPrice    Decimal  @map("unit_price") @db.Decimal(18, 0)
+  lineTotal    Decimal  @map("line_total") @db.Decimal(18, 0)
+  note         String?
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  tenant  Tenant            @relation(fields: [tenantId], references: [id])
+  order   Order             @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  options OrderLineOption[]
+
+  @@index([tenantId])
+  @@index([tenantId, orderId])
+  @@map("order_lines")
+}
+
+model OrderLineOption {
+  id          String  @id @default(uuid())
+  tenantId    String  @map("tenant_id")
+  orderLineId String  @map("order_line_id")
+  optionId    String  @map("option_id")
+  groupName   String  @map("group_name")
+  nameSnapshot String @map("name_snapshot")
+  priceDelta  Decimal @map("price_delta") @db.Decimal(18, 0)
+
+  tenant    Tenant    @relation(fields: [tenantId], references: [id])
+  orderLine OrderLine @relation(fields: [orderLineId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId])
+  @@index([tenantId, orderLineId])
+  @@map("order_line_options")
+}
+
+model Payment {
+  id           String        @id @default(uuid())
+  tenantId     String        @map("tenant_id")
+  branchId     String        @map("branch_id")
+  orderId      String        @map("order_id")
+  shiftId      String        @map("shift_id")
+  method       PaymentMethod
+  amount       Decimal       @db.Decimal(18, 0)
+  changeAmount Decimal       @default(0) @map("change_amount") @db.Decimal(18, 0)
+  referenceNo  String?       @map("reference_no")
+  status       PaymentStatus @default(PAID)
+  paidAt       DateTime      @default(now()) @map("paid_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+  branch Branch @relation(fields: [branchId], references: [id])
+  order  Order  @relation(fields: [orderId], references: [id])
+  shift  Shift  @relation(fields: [shiftId], references: [id])
+
+  @@index([tenantId])
+  @@index([tenantId, orderId])
+  @@map("payments")
+}
+
+model OrderVoidRefund {
+  id           String         @id @default(uuid())
+  tenantId     String         @map("tenant_id")
+  orderId      String         @map("order_id")
+  type         VoidRefundType
+  reasonId     String?        @map("reason_id")
+  reasonText   String         @map("reason_text")
+  amount       Decimal        @db.Decimal(18, 0)
+  requestedBy  String         @map("requested_by")
+  approvedBy   String         @map("approved_by")
+  approvedAt   DateTime       @default(now()) @map("approved_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+  order  Order  @relation(fields: [orderId], references: [id])
+
+  @@index([tenantId])
+  @@index([tenantId, orderId])
+  @@map("order_voids_refunds")
+}
+
+model IdempotencyKey {
+  id           String   @id @default(uuid())
+  tenantId     String   @map("tenant_id")
+  key          String
+  requestHash  String   @map("request_hash")
+  responseJson Json     @map("response_json")
+  createdAt    DateTime @default(now()) @map("created_at")
+  expiresAt    DateTime @map("expires_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+
+  @@unique([tenantId, key])
+  @@index([tenantId])
+  @@map("idempotency_keys")
+}
+
+model PrintTemplate {
+  id        String       @id @default(uuid())
+  tenantId  String       @map("tenant_id")
+  branchId  String?      @map("branch_id")
+  type      PrintJobType
+  name      String
+  paperWidth Int         @default(80) @map("paper_width")
+  header    String?
+  footer    String?
+  createdAt DateTime     @default(now()) @map("created_at")
+  updatedAt DateTime     @updatedAt @map("updated_at")
+
+  tenant Tenant  @relation(fields: [tenantId], references: [id])
+  branch Branch? @relation(fields: [branchId], references: [id])
+
+  @@index([tenantId])
+  @@map("print_templates")
+}
+
+model PrintJob {
+  id          String         @id @default(uuid())
+  tenantId    String         @map("tenant_id")
+  branchId    String         @map("branch_id")
+  printerId   String?        @map("printer_id")
+  orderId     String         @map("order_id")
+  jobType     PrintJobType   @map("job_type")
+  payloadJson Json           @map("payload_json")
+  status      PrintJobStatus @default(QUEUED)
+  attempts    Int            @default(0)
+  isReprint   Boolean        @default(false) @map("is_reprint")
+  lastError   String?        @map("last_error")
+  createdAt   DateTime       @default(now()) @map("created_at")
+  updatedAt   DateTime       @updatedAt @map("updated_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+  branch Branch @relation(fields: [branchId], references: [id])
+  order  Order  @relation(fields: [orderId], references: [id])
+
+  @@index([tenantId])
+  @@index([tenantId, branchId, status])
+  @@map("print_jobs")
+}
+
+model ShiftAdjustment {
+  id         String   @id @default(uuid())
+  tenantId   String   @map("tenant_id")
+  shiftId    String   @map("shift_id")
+  amount     Decimal  @db.Decimal(18, 0)
+  reason     String
+  createdBy  String   @map("created_by")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+  shift  Shift  @relation(fields: [shiftId], references: [id])
+
+  @@index([tenantId])
+  @@index([tenantId, shiftId])
+  @@map("shift_adjustments")
+}
+
+model OfflinePriceMismatch {
+  id          String   @id @default(uuid())
+  tenantId    String   @map("tenant_id")
+  orderId     String   @map("order_id")
+  detailJson  Json     @map("detail_json")
+  reviewed    Boolean  @default(false)
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+  order  Order  @relation(fields: [orderId], references: [id])
+
+  @@index([tenantId])
+  @@map("offline_price_mismatches")
 }
