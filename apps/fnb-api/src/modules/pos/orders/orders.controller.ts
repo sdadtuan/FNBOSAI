@@ -24,6 +24,7 @@ import {
   SyncOrderDto,
   UpdateOrderDto,
   VoidOrderDto,
+  CancelOrderDto,
 } from './dto';
 
 @Controller('pos/orders')
@@ -124,6 +125,11 @@ export class OrdersController {
   @Post(':id/void')
   voidOrder(@CurrentUser() user: AuthUser, @Param('id') id: string, @Body() dto: VoidOrderDto) {
     return this.orders.voidOrRefund(user, id, dto);
+  }
+
+  @Post(':id/cancel')
+  cancel(@CurrentUser() user: AuthUser, @Param('id') id: string, @Body() dto: CancelOrderDto) {
+    return this.orders.cancel(user, id, dto.reasonText);
   }
 
   @Post(':id/lines/:lineId/prep')

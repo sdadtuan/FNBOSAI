@@ -21,6 +21,10 @@ describe('PIN lock after 5 failed attempts', () => {
       include: { employeeBranches: true },
     });
     const branchId = cashier.employeeBranches[0].branchId;
+    const registered = await request(app.getHttpServer())
+      .post('/api/auth/pos-device')
+      .send({ tenantCode: 'CAFE_ALPHA', branchId, name: 'PIN lock device' });
+    const device = registered.body as { deviceId: string; deviceToken: string };
 
     await prisma.employee.update({
       where: { id: cashier.id },
@@ -32,6 +36,8 @@ describe('PIN lock after 5 failed attempts', () => {
         tenantCode: 'CAFE_ALPHA',
         branchId,
         employeeId: cashier.id,
+        deviceId: device.deviceId,
+        deviceToken: device.deviceToken,
         pin: '000000',
       });
       expect(res.status).toBe(401);
@@ -41,6 +47,8 @@ describe('PIN lock after 5 failed attempts', () => {
       tenantCode: 'CAFE_ALPHA',
       branchId,
       employeeId: cashier.id,
+      deviceId: device.deviceId,
+      deviceToken: device.deviceToken,
       pin: '000000',
     });
     expect(fifth.status).toBe(403);
@@ -54,8 +62,10 @@ describe('PIN lock after 5 failed attempts', () => {
     const sixth = await request(app.getHttpServer()).post('/api/auth/pin-login').send({
       tenantCode: 'CAFE_ALPHA',
       branchId,
-      employeeId: cashier.id,
-      pin: '111111',
+        employeeId: cashier.id,
+        deviceId: device.deviceId,
+        deviceToken: device.deviceToken,
+        pin: '111111',
     });
     expect(sixth.status).toBe(403);
     expect(String(sixth.body.message)).toMatch(/khoá/i);

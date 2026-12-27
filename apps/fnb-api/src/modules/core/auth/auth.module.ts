@@ -5,6 +5,7 @@ import { PassportModule } from '@nestjs/passport';
 import { AuthController } from './auth.controller';
 import { AuthService } from './auth.service';
 import { JwtStrategy } from './jwt.strategy';
+import { requireJwtSecret } from '../../../common/secrets';
 
 @Module({
   imports: [
@@ -13,7 +14,7 @@ import { JwtStrategy } from './jwt.strategy';
       imports: [ConfigModule],
       inject: [ConfigService],
       useFactory: (config: ConfigService) => ({
-        secret: config.get<string>('JWT_SECRET') || 'change-me-fnbosai-jwt-dev-only',
+        secret: requireJwtSecret(),
         signOptions: { expiresIn: (config.get<string>('JWT_EXPIRES_IN') || '12h') as `${number}h` },
       }),
     }),

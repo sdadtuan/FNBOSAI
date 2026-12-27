@@ -7,8 +7,9 @@ import {
 import * as bcrypt from 'bcrypt';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
-import { ALL_BRANCH_ROLES, AuthUser } from '../../../common/types';
+import { AuthUser } from '../../../common/types';
 import { scopedBranchIds } from '../../../common/branch-scope';
+import { assertCanAssignRole, assertCanManageEmployee, assertNotSelfRoleChange } from '../../../common/role-rank';
 import {
   ChangeRoleDto,
   CreateEmployeeDto,
@@ -77,6 +78,7 @@ export class EmployeesService {
     if (dto.roleCode === 'SUPER_ADMIN') {
       throw new ForbiddenException('Tenant không được tự cấp quyền SUPER_ADMIN');
     }
+    assertCanAssignRole(user, dto.roleCode);
     await this.assertBranches(user, dto.branchIds);
     const emp = await this.prisma.employee.create({
       data: {
@@ -113,6 +115,10 @@ export class EmployeesService {
     });
     if (!before) throw new NotFoundException('Không tìm thấy nhân viên');
     await this.get(user, id);
+    if (user.sub !== id) assertCanManageEmployee(user, before);
+    if (dto.isActive === false && user.sub === id) {
+      throw new ForbiddenException('Không được tự vô hiệu hoá');
+    }
     if (dto.branchIds) {
       await this.assertBranches(user, dto.branchIds);
       await this.prisma.employeeBranch.deleteMany({
@@ -132,6 +138,7 @@ export class EmployeesService {
         fullName: dto.fullName,
         email: dto.email,
         isActive: dto.isActive,
+        ...(dto.isActive === false ? { tokenVersion: { increment: 1 } } : {}),
       },
       include: { employeeBranches: true },
     });
@@ -148,13 +155,13 @@ export class EmployeesService {
   }
 
   async changeRole(user: AuthUser, id: string, dto: ChangeRoleDto) {
-    if (!ALL_BRANCH_ROLES.includes(user.roleCode) && user.roleCode !== 'ACCOUNTANT_HR') {
-      throw new ForbiddenException('Bạn không được đổi vai trò');
-    }
     const before = await this.prisma.employee.findFirst({
       where: { id, tenantId: user.tenantId },
     });
     if (!before) throw new NotFoundException('Không tìm thấy nhân viên');
+    assertNotSelfRoleChange(user, id);
+    assertCanManageEmployee(user, before);
+    assertCanAssignRole(user, dto.roleCode);
     if (dto.roleCode === 'SUPER_ADMIN') {
       throw new ForbiddenException('Tenant không được tự cấp quyền SUPER_ADMIN');
     }
@@ -181,12 +188,14 @@ export class EmployeesService {
     });
     if (!before) throw new NotFoundException('Không tìm thấy nhân viên');
     await this.get(user, id);
+    if (user.sub !== id) assertCanManageEmployee(user, before);
     const emp = await this.prisma.employee.update({
       where: { id },
       data: {
         pinHash: await bcrypt.hash(dto.pin, 10),
         pinFailedAttempts: 0,
         pinLockedUntil: null,
+        tokenVersion: { increment: 1 },
       },
       include: { employeeBranches: true },
     });
@@ -227,9 +236,12 @@ export class EmployeesService {
 
   async remove(user: AuthUser, id: string) {
     await this.get(user, id);
+    const before = await this.prisma.employee.findFirstOrThrow({ where: { id, tenantId: user.tenantId } });
+    if (user.sub === id) throw new ForbiddenException('Không được tự vô hiệu hoá');
+    assertCanManageEmployee(user, before);
     const emp = await this.prisma.employee.update({
       where: { id },
-      data: { isActive: false },
+      data: { isActive: false, tokenVersion: { increment: 1 } },
       include: { employeeBranches: true },
     });
     await this.audit.append({

@@ -1,7 +1,7 @@
 import { Body, Controller, Get, Post, Query, Req } from '@nestjs/common';
 import { Request } from 'express';
 import { AuthService } from './auth.service';
-import { LoginDto, PinLoginDto } from './dto';
+import { LoginDto, PinLoginDto, RegisterPosDeviceDto } from './dto';
 
 @Controller('auth')
 export class AuthController {
@@ -15,6 +15,11 @@ export class AuthController {
   @Post('pin-login')
   pinLogin(@Body() dto: PinLoginDto, @Req() req: Request) {
     return this.auth.pinLogin(dto, req.ip);
+  }
+
+  @Post('pos-device')
+  registerDevice(@Body() dto: RegisterPosDeviceDto, @Req() req: Request) {
+    return this.auth.registerPosDevice(dto, req.ip);
   }
 
   @Get('pin-context')

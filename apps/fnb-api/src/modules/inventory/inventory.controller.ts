@@ -12,6 +12,7 @@ import {
   POS_SELL_ROLES,
 } from '../../common/types';
 import { InventoryService } from './inventory.service';
+import { CountDto, ReceiptDto, RecipeDto, WasteDto } from './dto';
 
 @Controller('inventory')
 @UseGuards(JwtAuthGuard, TenantGuard, RolesGuard)
@@ -48,14 +49,7 @@ export class InventoryController {
 
   @Post('recipes')
   @Roles(...INVENTORY_WRITE_ROLES)
-  upsertRecipe(@CurrentUser() user: AuthUser, @Body() dto: {
-    menuItemId?: string;
-    variantId?: string;
-    optionId?: string;
-    wastePct?: number;
-    effectiveFrom?: string;
-    lines: { ingredientId: string; qtyBase: number }[];
-  }) {
+  upsertRecipe(@CurrentUser() user: AuthUser, @Body() dto: RecipeDto) {
     return this.inventory.upsertRecipe(user, dto);
   }
 
@@ -89,25 +83,19 @@ export class InventoryController {
 
   @Post('receipts')
   @Roles(...INVENTORY_WRITE_ROLES)
-  receive(@CurrentUser() user: AuthUser, @Body() dto: {
-    branchId: string;
-    supplierName: string;
-    docNo?: string;
-    idempotencyKey?: string;
-    lines: { ingredientId: string; qty: number; unitName: string; unitCost: number; lotNo?: string; expiryDate?: string }[];
-  }) {
+  receive(@CurrentUser() user: AuthUser, @Body() dto: ReceiptDto) {
     return this.inventory.receive(user, dto);
   }
 
   @Post('waste')
   @Roles(...INVENTORY_WRITE_ROLES)
-  waste(@CurrentUser() user: AuthUser, @Body() dto: { branchId: string; reason: string; lines: { ingredientId: string; qtyBase: number }[] }) {
+  waste(@CurrentUser() user: AuthUser, @Body() dto: WasteDto) {
     return this.inventory.waste(user, dto);
   }
 
   @Post('counts')
   @Roles(...INVENTORY_WRITE_ROLES)
-  createCount(@CurrentUser() user: AuthUser, @Body() dto: { branchId: string; lines: { ingredientId: string; countedQty: number }[] }) {
+  createCount(@CurrentUser() user: AuthUser, @Body() dto: CountDto) {
     return this.inventory.createCount(user, dto);
   }
 
@@ -132,7 +120,8 @@ export class InventoryController {
   @Post('simulate-fail-next')
   @Roles(...INVENTORY_WRITE_ROLES)
   simulateFail() {
-    if (process.env.NODE_ENV === 'production') {
+    const env = process.env.NODE_ENV || 'development';
+    if (env !== 'development' && env !== 'test') {
       return { ok: false };
     }
     this.inventory.failNextDeduction = true;
@@ -148,6 +137,6 @@ export class PosStockController {
   @Get('branches/:branchId/stock-warnings')
   @Roles(...POS_SELL_ROLES)
   warnings(@CurrentUser() user: AuthUser, @Param('branchId') branchId: string) {
-    return this.inventory.warningsForPos(user.tenantId, branchId);
+    return this.inventory.warningsForPos(user, branchId);
   }
 }

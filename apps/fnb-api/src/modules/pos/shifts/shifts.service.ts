@@ -4,12 +4,12 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import * as bcrypt from 'bcrypt';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { AuditService } from '../../core/audit/audit.service';
 import { AuthUser, SHIFT_APPROVE_ROLES } from '../../../common/types';
 import { assertBranchAccess } from '../../../common/branch-scope';
 import { toDecimal, toNumber } from '../../../common/money';
+import { AuthService } from '../../core/auth/auth.service';
 
 export const SHIFT_DIFF_THRESHOLD = 10000;
 
@@ -18,6 +18,7 @@ export class ShiftsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
+    private readonly auth: AuthService,
   ) {}
 
   async current(user: AuthUser, branchId: string) {
@@ -35,23 +36,28 @@ export class ShiftsService {
       where: { id: branchId, tenantId: user.tenantId, status: 'ACTIVE' },
     });
     if (!branch) throw new NotFoundException('Không tìm thấy chi nhánh');
-    const existing = await this.current(user, branchId);
-    if (existing) throw new BadRequestException('Chi nhánh đang có ca mở');
     if (deviceId) {
       const device = await this.prisma.device.findFirst({
         where: { id: deviceId, tenantId: user.tenantId, branchId },
       });
       if (!device) throw new BadRequestException('Thiết bị không thuộc chi nhánh');
     }
-    const shift = await this.prisma.shift.create({
-      data: {
-        tenantId: user.tenantId,
-        branchId,
-        deviceId,
-        openedById: user.sub,
-        openingCash: toDecimal(openingCash),
-        status: 'OPEN',
-      },
+    const shift = await this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`${user.tenantId}:${branchId}`}))`;
+      const existing = await tx.shift.findFirst({
+        where: { tenantId: user.tenantId, branchId, status: { in: ['OPEN', 'PENDING_APPROVAL'] } },
+      });
+      if (existing) throw new BadRequestException('Chi nhánh đang có ca mở');
+      return tx.shift.create({
+        data: {
+          tenantId: user.tenantId,
+          branchId,
+          deviceId,
+          openedById: user.sub,
+          openingCash: toDecimal(openingCash),
+          status: 'OPEN',
+        },
+      });
     });
     await this.audit.append({
       tenantId: user.tenantId,
@@ -110,15 +116,18 @@ export class ShiftsService {
       where: { id: shiftId, tenantId },
     });
     const payments = await this.prisma.payment.findMany({
-      where: { tenantId, shiftId, method: 'CASH', status: 'PAID', order: { status: 'PAID' } },
+      where: {
+        tenantId,
+        shiftId,
+        method: 'CASH',
+        status: 'PAID',
+        order: { status: { in: ['PAID', 'VOIDED', 'REFUNDED'] } },
+      },
     });
     const moves = await this.prisma.cashMovement.findMany({
       where: { tenantId, shiftId },
     });
-    const cashInSales = payments.reduce(
-      (s, p) => s + toNumber(p.amount) - toNumber(p.changeAmount),
-      0,
-    );
+    const cashInSales = payments.reduce((s, p) => s + toNumber(p.amount), 0);
     const cashIn = moves.filter((m) => m.type === 'IN').reduce((s, m) => s + toNumber(m.amount), 0);
     const cashOut = moves.filter((m) => m.type === 'OUT').reduce((s, m) => s + toNumber(m.amount), 0);
     return toNumber(shift.openingCash) + cashInSales + cashIn - cashOut;
@@ -132,7 +141,9 @@ export class ShiftsService {
     managerPin?: string,
   ) {
     const shift = await this.getOwned(user, shiftId);
-    if (shift.status === 'CLOSED') {
+    await this.prisma.$queryRaw`SELECT id FROM shifts WHERE id = ${shiftId} AND tenant_id = ${user.tenantId} FOR UPDATE`;
+    const locked = await this.prisma.shift.findFirstOrThrow({ where: { id: shiftId, tenantId: user.tenantId } });
+    if (locked.status === 'CLOSED' || shift.status === 'CLOSED') {
       throw new BadRequestException('Ca đã đóng và bị khoá');
     }
     const openOrders = await this.prisma.order.count({
@@ -236,20 +247,6 @@ export class ShiftsService {
   }
 
   async verifyManagerPin(tenantId: string, branchId: string, pin: string) {
-    const managers = await this.prisma.employee.findMany({
-      where: {
-        tenantId,
-        isActive: true,
-        pinHash: { not: null },
-        roleCode: { in: ['OWNER', 'CHAIN_MANAGER', 'BRANCH_MANAGER'] },
-        employeeBranches: { some: { branchId, tenantId } },
-      },
-    });
-    for (const emp of managers) {
-      if (emp.pinHash && (await bcrypt.compare(pin, emp.pinHash))) {
-        return emp;
-      }
-    }
-    throw new ForbiddenException('PIN quản lý không đúng');
+    return this.auth.verifyManagerPinLimited(tenantId, branchId, pin);
   }
 }

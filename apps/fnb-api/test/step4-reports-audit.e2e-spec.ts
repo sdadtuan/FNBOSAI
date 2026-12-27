@@ -202,12 +202,12 @@ describe('Step 4 reports, audit, isolation, idempotent replay', () => {
     await request(app.getHttpServer())
       .post(`/api/pos/orders/${refunded.paid.id}/void`)
       .set({ Authorization: `Bearer ${cashierToken}` })
-      .send({ type: 'REFUND', reasonText: 'Khách trả hàng', managerPin: '110003' })
+      .send({ type: 'REFUND', reasonText: 'Khách trả hàng', managerPin: '110003', prepStatus: 'QUEUED' })
       .expect(201);
     await request(app.getHttpServer())
       .post(`/api/pos/orders/${voided.paid.id}/void`)
       .set({ Authorization: `Bearer ${cashierToken}` })
-      .send({ type: 'VOID', reasonText: 'Huỷ bill', managerPin: '110003' })
+      .send({ type: 'VOID', reasonText: 'Huỷ bill', managerPin: '110003', prepStatus: 'QUEUED' })
       .expect(201);
 
     const prisma = prismaOf(app);
@@ -225,9 +225,17 @@ describe('Step 4 reports, audit, isolation, idempotent replay', () => {
       where: { branchId, status: { in: ['PAID', 'REFUNDED', 'VOIDED'] }, paidAt: { not: null } },
     });
     const inToday = bills.filter((o) => businessDate(o.paidAt!, 'Asia/Ho_Chi_Minh', '04:00') === today);
-    const expected =
-      inToday.filter((o) => o.status === 'PAID').reduce((s, o) => s + Number(o.grandTotal), 0) -
-      inToday.filter((o) => o.status === 'REFUNDED').reduce((s, o) => s + Number(o.grandTotal), 0);
+    const sold = inToday
+      .filter((o) => o.status === 'PAID' || o.status === 'REFUNDED')
+      .reduce((s, o) => s + Number(o.grandTotal), 0);
+    const refundRows = await prisma.orderVoidRefund.findMany({
+      where: { tenantId: (await prisma.tenant.findUniqueOrThrow({ where: { code: 'CAFE_ALPHA' } })).id, type: 'REFUND' },
+      include: { order: true },
+    });
+    const refundsToday = refundRows
+      .filter((row) => row.order.branchId === branchId && businessDate(row.approvedAt, 'Asia/Ho_Chi_Minh', '04:00') === today)
+      .reduce((s, row) => s + Number(row.amount), 0);
+    const expected = sold - refundsToday;
     expect(reportToday.body.current.revenue).toBe(expected);
     expect(reportToday.body.methodology).toMatch(/grandTotal/);
 
@@ -305,8 +313,7 @@ describe('Step 4 reports, audit, isolation, idempotent replay', () => {
     const cashierItems = await request(app.getHttpServer())
       .get(`/api/reports/items?from=${today}&to=${today}&branchId=${branchId}`)
       .set({ Authorization: `Bearer ${cashierToken}` })
-      .expect(200);
-    expect(JSON.stringify(cashierItems.body)).not.toMatch(/cogs|grossProfit|foodCostPct/);
+      .expect(403);
 
     const csv = await request(app.getHttpServer())
       .get(`/api/reports/export?type=items&format=csv&from=${today}&to=${today}&branchId=${branchId}`)

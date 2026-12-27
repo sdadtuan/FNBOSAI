@@ -49,7 +49,10 @@ export function AdminShell({ children, title }: { children: React.ReactNode; tit
         <div className="w-[54px] h-[54px] rounded-[19px] grid place-items-center font-extrabold" style={{ background: 'var(--g-brand)' }}>F</div>
         <div className="text-[12px] font-extrabold tracking-wide">FNBOSAI</div>
         <nav className="flex flex-col gap-3 w-full items-center mt-2">
-          {NAV.filter((item) => item.href !== '/admin/audit' || user.roleCode !== 'CASHIER').map((item) => {
+          {NAV.filter((item) => {
+            if (user.roleCode === 'CASHIER' && (item.href === '/admin/audit' || item.href === '/admin/reports')) return false;
+            return true;
+          }).map((item) => {
             const active = pathname === item.href;
             return (
               <Link key={item.href} href={item.href} className="flex flex-col items-center gap-1 w-[84px] text-[11px] font-bold" style={{ color: active ? '#fff' : 'rgba(255,255,255,.62)' }}>

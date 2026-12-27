@@ -39,7 +39,13 @@ export default function ReportsPage() {
     }
   }
 
-  useEffect(() => { void load(); }, []);
+  useEffect(() => {
+    if (getUser()?.roleCode === 'CASHIER') {
+      setError('Thu ngân chỉ xem thông tin ca của mình trên POS.');
+      return;
+    }
+    void load();
+  }, []);
 
   async function download(type: string, format: 'csv' | 'excel') {
     const token = getToken();

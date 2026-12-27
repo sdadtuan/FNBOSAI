@@ -125,7 +125,7 @@ describe('Step 2 POS payment, shift, print, tenant isolation', () => {
     }
     expect(new Set(created).size).toBe(3);
 
-    for (const key of keys) {
+    for (const [index, key] of keys.entries()) {
       const replay = await request(app.getHttpServer())
         .post('/api/pos/orders/sync')
         .set({ Authorization: `Bearer ${cashierToken}` })
@@ -136,9 +136,9 @@ describe('Step 2 POS payment, shift, print, tenant isolation', () => {
           idempotencyKey: key,
           lines: [line(1)],
           payments: [{ method: 'CASH', amount: 1, tendered: 1 }],
-        })
-        .expect(201);
-      expect(created).toContain(replay.body.id);
+        });
+      expect(replay.status).toBe(409);
+      void index;
     }
 
     const prisma = prismaOf(app);
@@ -291,7 +291,7 @@ describe('Step 2 POS payment, shift, print, tenant isolation', () => {
     const voided = await request(app.getHttpServer())
       .post(`/api/pos/orders/${created.body.id}/void`)
       .set({ Authorization: `Bearer ${cashierToken}` })
-      .send({ type: 'VOID', reasonText: 'Khách đổi ý', managerPin: '110003' })
+      .send({ type: 'VOID', reasonText: 'Khách đổi ý', managerPin: '110003', prepStatus: 'QUEUED' })
       .expect(201);
     expect(voided.body.status).toBe('VOIDED');
     expect(voided.body.voids[0].requestedBy).toBeTruthy();

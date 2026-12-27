@@ -108,6 +108,7 @@ export class InventoryService {
   ) {
     if (!dto.lines?.length) throw new BadRequestException('BOM phải có nguyên liệu');
     for (const line of dto.lines) {
+      if (!(line.qtyBase > 0)) throw new BadRequestException('Số lượng phải dương');
       const ing = await this.prisma.ingredient.findFirst({
         where: { id: line.ingredientId, tenantId: user.tenantId },
       });
@@ -128,7 +129,9 @@ export class InventoryService {
       },
       orderBy: { version: 'desc' },
     });
-    if (last) {
+    const effectiveFrom = dto.effectiveFrom ? new Date(dto.effectiveFrom) : new Date();
+    const future = effectiveFrom.getTime() > Date.now();
+    if (last && !future) {
       await this.prisma.recipe.update({ where: { id: last.id }, data: { isActive: false } });
     }
     return this.prisma.recipe.create({
@@ -139,7 +142,8 @@ export class InventoryService {
         optionId: dto.optionId,
         version: (last?.version ?? 0) + 1,
         wastePct: dto.wastePct ?? 0,
-        effectiveFrom: dto.effectiveFrom ? new Date(dto.effectiveFrom) : new Date(),
+        effectiveFrom,
+        isActive: true,
         lines: {
           create: dto.lines.map((l) => ({
             tenantId: user.tenantId,
@@ -299,6 +303,7 @@ export class InventoryService {
           include: { units: true },
         });
         if (!ing) throw new BadRequestException('Nguyên liệu không thuộc tenant');
+        if (!(line.qty > 0)) throw new BadRequestException('Số lượng phải dương');
         let factor = 1;
         if (line.unitName && line.unitName !== ing.baseUnit) {
           const unit = ing.units.find((u) => u.name === line.unitName);
@@ -358,6 +363,13 @@ export class InventoryService {
   ) {
     if (!dto.reason?.trim()) throw new BadRequestException('Hao hụt bắt buộc có lý do');
     assertBranchAccess(user, dto.branchId);
+    for (const line of dto.lines) {
+      if (!(line.qtyBase > 0)) throw new BadRequestException('Số lượng phải dương');
+      const ing = await this.prisma.ingredient.findFirst({
+        where: { id: line.ingredientId, tenantId: user.tenantId },
+      });
+      if (!ing) throw new BadRequestException('Nguyên liệu không thuộc tenant');
+    }
     return this.prisma.$transaction(async (tx) => {
       const wh = await this.defaultWarehouse(user.tenantId, dto.branchId, tx);
       return this.postDoc(tx, {
@@ -386,6 +398,11 @@ export class InventoryService {
     const wh = await this.defaultWarehouse(user.tenantId, dto.branchId);
     const lines = [];
     for (const line of dto.lines) {
+      if (!(line.countedQty >= 0)) throw new BadRequestException('Số lượng kiểm kê không hợp lệ');
+      const ing = await this.prisma.ingredient.findFirst({
+        where: { id: line.ingredientId, tenantId: user.tenantId },
+      });
+      if (!ing) throw new BadRequestException('Nguyên liệu không thuộc tenant');
       const bal = await this.prisma.stockBalance.findFirst({
         where: { tenantId: user.tenantId, warehouseId: wh.id, ingredientId: line.ingredientId },
       });
@@ -421,6 +438,13 @@ export class InventoryService {
     if (count.status === 'APPROVED') {
       return { countId: count.id, doc: null, replayed: true };
     }
+    const claimed = await this.prisma.stockCount.updateMany({
+      where: { id: count.id, tenantId: user.tenantId, status: 'PENDING' },
+      data: { status: 'APPROVED', approvedBy: user.sub },
+    });
+    if (claimed.count === 0) {
+      return { countId: count.id, doc: null, replayed: true };
+    }
     const diffs = count.lines
       .map((l) => ({
         ingredientId: l.ingredientId,
@@ -447,10 +471,6 @@ export class InventoryService {
                 amount: 0,
               })),
             });
-      await tx.stockCount.update({
-        where: { id: count.id },
-        data: { status: 'APPROVED', approvedBy: user.sub },
-      });
       return posted;
     });
     await this.audit.append({
@@ -516,7 +536,7 @@ export class InventoryService {
           where: { id: opt.optionId, tenantId: ctx.tenantId },
           include: { optionGroup: true },
         });
-        if (option?.optionGroup.name !== 'Topping') continue;
+        if (option?.optionGroup.kind !== 'TOPPING') continue;
         const topping = await this.activeRecipe(ctx.tenantId, null, null, opt.optionId, tx);
         if (!topping) {
           throw new BadRequestException(`Thiếu BOM topping ${opt.nameSnapshot}`);
@@ -754,7 +774,9 @@ export class InventoryService {
     return last;
   }
 
-  async warningsForPos(tenantId: string, branchId: string) {
+  async warningsForPos(user: AuthUser, branchId: string) {
+    assertBranchAccess(user, branchId);
+    const tenantId = user.tenantId;
     const wh = await this.prisma.warehouse.findFirst({
       where: { tenantId, branchId, isDefault: true },
     });
@@ -860,7 +882,10 @@ export class InventoryService {
       `;
     }
     for (const ingredientId of ids) {
-      const line = input.lines.find((l) => l.ingredientId === ingredientId)!;
+      const same = input.lines.filter((l) => l.ingredientId === ingredientId);
+      const qtySum = same.reduce((s, l) => s + l.qtyBase, 0);
+      const costSum = same.reduce((s, l) => s + l.qtyBase * l.unitCost, 0);
+      const unitCost = qtySum ? costSum / qtySum : same[0].unitCost;
       let bal = await tx.stockBalance.findFirst({
         where: { tenantId: input.tenantId, warehouseId: input.warehouseId, ingredientId },
       });
@@ -870,16 +895,16 @@ export class InventoryService {
       const change = !applyQty
         ? 0
         : input.signed
-          ? line.qtyBase
+          ? qtySum
           : input.inbound
-            ? Math.abs(line.qtyBase)
-            : -Math.abs(line.qtyBase);
+            ? Math.abs(qtySum)
+            : -Math.abs(qtySum);
       const prevQty = toNumber(bal.qtyBase);
       const nextQty = prevQty + change;
       let avg = toNumber(bal.avgCost);
       if (input.inbound && change > 0 && input.docType === 'RECEIPT') {
-        if (prevQty <= 0) avg = line.unitCost;
-        else avg = (prevQty * avg + change * line.unitCost) / nextQty;
+        if (prevQty <= 0) avg = unitCost;
+        else avg = (prevQty * avg + change * unitCost) / nextQty;
       }
       await tx.stockBalance.update({
         where: { id: bal.id },
@@ -893,7 +918,7 @@ export class InventoryService {
           stockDocId: doc.id,
           qtyChange: change,
           qtyAfter: nextQty,
-          unitCost: input.docType === 'RECEIPT' ? line.unitCost : avg,
+          unitCost: input.docType === 'RECEIPT' ? unitCost : avg,
         },
       });
     }

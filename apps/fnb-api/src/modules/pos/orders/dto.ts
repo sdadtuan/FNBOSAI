@@ -124,6 +124,20 @@ export class VoidOrderDto {
 
   @IsString()
   managerPin!: string;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(1)
+  amount?: number;
+
+  @IsOptional()
+  @IsEnum(['QUEUED', 'IN_PROGRESS', 'DONE'] as never)
+  prepStatus?: 'QUEUED' | 'IN_PROGRESS' | 'DONE';
+}
+
+export class CancelOrderDto {
+  @IsString()
+  reasonText!: string;
 }
 
 export class SyncOrderDto extends CreateOrderDto {

@@ -6,6 +6,7 @@ import { api, setSession, SessionUser } from '@/lib/api';
 
 export default function LoginPage() {
   const router = useRouter();
+  const [tenantCode, setTenantCode] = useState('CAFE_ALPHA');
   const [email, setEmail] = useState('owner@cafe-alpha.local');
   const [password, setPassword] = useState('Owner@123');
   const [error, setError] = useState('');
@@ -18,10 +19,10 @@ export default function LoginPage() {
     try {
       const res = await api<{ accessToken: string; user: SessionUser }>('/auth/login', {
         method: 'POST',
-        body: JSON.stringify({ email, password }),
+        body: JSON.stringify({ tenantCode, email, password }),
       });
       setSession(res.accessToken, res.user);
-      router.push('/admin/reports');
+      router.push(res.user.roleCode === 'CASHIER' ? '/pos' : '/admin/reports');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Đăng nhập thất bại');
     } finally {
@@ -47,7 +48,10 @@ export default function LoginPage() {
         </section>
         <form onSubmit={onSubmit} className="card p-8 flex flex-col gap-4">
           <h2 className="text-2xl font-extrabold">Đăng nhập quản trị</h2>
-          <p style={{ color: 'var(--text-3)' }}>Dùng email và mật khẩu của nhân viên.</p>
+          <p style={{ color: 'var(--text-3)' }}>Dùng mã thương hiệu, email và mật khẩu của nhân viên.</p>
+          <label className="font-bold text-sm">Mã thương hiệu
+            <input className="input mt-2" value={tenantCode} onChange={(e) => setTenantCode(e.target.value.toUpperCase())} />
+          </label>
           <label className="font-bold text-sm">Email
             <input className="input mt-2" value={email} onChange={(e) => setEmail(e.target.value)} />
           </label>

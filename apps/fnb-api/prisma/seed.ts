@@ -314,11 +314,11 @@ async function upsertOptionGroup(
   if (group) {
     group = await prisma.optionGroup.update({
       where: { id: group.id },
-      data: { selectionType, minSelect, maxSelect, isRequired },
+      data: { selectionType, minSelect, maxSelect, isRequired, kind: name === 'Topping' ? 'TOPPING' : 'OPTION' },
     });
   } else {
     group = await prisma.optionGroup.create({
-      data: { tenantId, name, selectionType, minSelect, maxSelect, isRequired },
+      data: { tenantId, name, selectionType, minSelect, maxSelect, isRequired, kind: name === 'Topping' ? 'TOPPING' : 'OPTION' },
     });
   }
 

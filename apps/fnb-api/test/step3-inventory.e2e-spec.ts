@@ -252,6 +252,7 @@ describe('Step 3 inventory BOM deduct, void, isolation', () => {
         idempotencyKey: syncKey,
         lines: [{ menuItemId: milkTeaId, variantId: milkTeaM, optionIds: [sugarId, iceId], qty: 1 }],
         payments: [{ method: 'CASH', amount: grand, tendered: grand }],
+        clientGrandTotal: grand,
       })
       .expect(201);
     const beta = await prisma.tenant.findUniqueOrThrow({ where: { code: 'TEA_BETA' } });
@@ -338,7 +339,7 @@ describe('Step 3 inventory BOM deduct, void, isolation', () => {
       await request(app.getHttpServer())
         .post(`/api/pos/orders/${paid.id}/void`)
         .set({ Authorization: `Bearer ${betaCashierToken}` })
-        .send({ type: 'VOID', reasonText: 'Khách đổi ý', managerPin: '220003' })
+        .send({ type: 'VOID', reasonText: 'Khách đổi ý', managerPin: '220003', prepStatus: prep })
         .expect(201);
       const afterVoid = await prisma.stockBalance.findFirstOrThrow({
         where: { warehouseId: wh.id, ingredientId: tea.id },
@@ -348,7 +349,7 @@ describe('Step 3 inventory BOM deduct, void, isolation', () => {
       await request(app.getHttpServer())
         .post(`/api/pos/orders/${paid.id}/void`)
         .set({ Authorization: `Bearer ${betaCashierToken}` })
-        .send({ type: 'VOID', reasonText: 'Khách đổi ý', managerPin: '220003' })
+        .send({ type: 'VOID', reasonText: 'Khách đổi ý', managerPin: '220003', prepStatus: prep })
         .expect(400);
     }
 

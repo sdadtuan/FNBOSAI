@@ -18,9 +18,11 @@ import { PrintService } from './print/print.service';
 import { PrintBridgeController, PrintJobsController } from './print/print.controller';
 import { DevicesController } from './devices/devices.controller';
 import { InventoryModule } from '../inventory/inventory.module';
+import { AuthModule } from '../core/auth/auth.module';
+import { OutboxWorker } from './print/outbox.worker';
 
 @Module({
-  imports: [InventoryModule],
+  imports: [InventoryModule, AuthModule],
   controllers: [
     CategoriesController,
     MenuItemsController,
@@ -41,6 +43,7 @@ import { InventoryModule } from '../inventory/inventory.module';
     OrdersService,
     ShiftsService,
     PrintService,
+    OutboxWorker,
   ],
 })
 export class PosModule {}

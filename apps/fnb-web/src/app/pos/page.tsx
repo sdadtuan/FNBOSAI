@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, clearSession, getUser, SessionUser, vnd } from '@/lib/api';
 import {
   cacheMenu,
@@ -33,7 +33,11 @@ type Item = {
   variants: Variant[];
   optionGroups: Group[];
 };
-type Menu = { branch: { id: string; name: string }; categories: { id: string; name: string; items: Item[] }[] };
+type Menu = {
+  branch: { id: string; name: string };
+  pricing?: { vatPercent: number; roundingUnit: number };
+  categories: { id: string; name: string; items: Item[] }[];
+};
 type CartLine = {
   key: string;
   menuItemId: string;
@@ -52,7 +56,16 @@ type Order = {
   status: string;
   grandTotal: number;
   orderType: string;
-  lines: { itemName: string; variantName: string; qty: number; lineTotal: number }[];
+  lines: {
+    itemName: string;
+    variantName: string;
+    qty: number;
+    lineTotal: number;
+    menuItemId: string;
+    variantId: string | null;
+    unitPrice: number;
+    options: { optionId: string; nameSnapshot: string }[];
+  }[];
 };
 
 const DENOMS = [500000, 200000, 100000, 50000, 20000, 10000, 5000, 2000, 1000];
@@ -81,6 +94,12 @@ export default function PosPage() {
   const [tab, setTab] = useState<'sell' | 'shift' | 'bills'>('sell');
   const [counts, setCounts] = useState<Record<number, number>>({});
   const [managerPin, setManagerPin] = useState('');
+  const [voidReason, setVoidReason] = useState('');
+  const [voidPin, setVoidPin] = useState('');
+  const [voidPrep, setVoidPrep] = useState<'QUEUED' | 'IN_PROGRESS' | 'DONE'>('QUEUED');
+  const [paying, setPaying] = useState(false);
+  const syncing = useRef(false);
+  const [cartKey, setCartKey] = useState(() => crypto.randomUUID());
   const [stockWarn, setStockWarn] = useState<{ name: string; qtyBase: number; minQty: number }[]>([]);
   const deviceId = typeof window !== 'undefined' ? getDeviceId() : 'ssr';
 
@@ -99,13 +118,22 @@ export default function PosPage() {
   }, [user, branchId, deviceId]);
 
   const syncQueue = useCallback(async () => {
-    if (!user || !navigator.onLine) return;
-    const queue = await listQueue(user.tenantId, branchId, deviceId);
-    for (const bill of queue) {
-      await api('/pos/orders/sync', { method: 'POST', body: JSON.stringify(bill) });
-      await removeQueued(user.tenantId, branchId, deviceId, bill.idempotencyKey);
+    if (!user || !navigator.onLine || syncing.current) return;
+    syncing.current = true;
+    try {
+      const queue = await listQueue(user.tenantId, branchId, deviceId);
+      for (const bill of queue) {
+        try {
+          await api('/pos/orders/sync', { method: 'POST', body: JSON.stringify(bill) });
+          await removeQueued(user.tenantId, branchId, deviceId, bill.idempotencyKey);
+        } catch (err) {
+          setMsg(err instanceof Error ? err.message : 'Đồng bộ bill offline thất bại');
+        }
+      }
+      await refreshPending();
+    } finally {
+      syncing.current = false;
     }
-    await refreshPending();
   }, [user, branchId, deviceId, refreshPending]);
 
   useEffect(() => {
@@ -125,6 +153,8 @@ export default function PosPage() {
       try {
         const current = await api<Shift | null>(`/pos/shifts/current?branchId=${branchId}`);
         setShift(current);
+        if (current) localStorage.setItem(`fnb_shift_${branchId}`, JSON.stringify(current));
+        await syncQueue();
         const data = await api<Menu>(`/pos/branches/${branchId}/menu`);
         setMenu(data);
         setCatId(data.categories[0]?.id ?? '');
@@ -140,6 +170,8 @@ export default function PosPage() {
           setCatId(cached.categories[0]?.id ?? '');
         }
         setOnline(false);
+        const savedShift = localStorage.getItem(`fnb_shift_${branchId}`);
+        if (savedShift) setShift(JSON.parse(savedShift) as Shift);
       }
       const saved = await readCart<CartLine[]>(user.tenantId, branchId, deviceId);
       if (saved) setCart(saved);
@@ -153,8 +185,10 @@ export default function PosPage() {
 
   const items = menu?.categories.find((c) => c.id === catId)?.items ?? [];
   const subtotal = cart.reduce((s, l) => s + l.unitPrice * l.qty, 0);
-  const tax = Math.round(subtotal * 0.08);
-  const grand = Math.round((subtotal + tax) / 1000) * 1000;
+  const vatPercent = menu?.pricing?.vatPercent ?? 8;
+  const roundingUnit = menu?.pricing?.roundingUnit ?? 1000;
+  const tax = Math.round(subtotal * (vatPercent / 100));
+  const grand = Math.round((subtotal + tax) / roundingUnit) * roundingUnit;
 
   function openPicker(item: Item) {
     if (!item.isAvailable) return;
@@ -203,13 +237,15 @@ export default function PosPage() {
       body: JSON.stringify({ branchId, openingCash }),
     });
     setShift(row);
+    localStorage.setItem(`fnb_shift_${branchId}`, JSON.stringify(row));
     setMsg('Đã mở ca');
   }
 
   async function checkout(offlineCash = false) {
-    if (!user || !cart.length) return;
-    const clientOrderId = crypto.randomUUID();
-    const idempotencyKey = crypto.randomUUID();
+    if (!user || !cart.length || paying) return;
+    setPaying(true);
+    const clientOrderId = cartKey;
+    const idempotencyKey = cartKey;
     const lines = cart.map((l) => ({
       menuItemId: l.menuItemId,
       variantId: l.variantId,
@@ -231,9 +267,34 @@ export default function PosPage() {
       };
       await enqueueBill(user.tenantId, branchId, deviceId, bill);
       await persistCart([]);
+      setCartKey(crypto.randomUUID());
       setPayOpen(false);
       await refreshPending();
-      setMsg('Đã lưu bill offline. Sẽ đồng bộ khi có mạng.');
+      try {
+        await fetch('/print-bridge/print', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            id: bill.idempotencyKey,
+            jobType: 'RECEIPT',
+            payloadJson: {
+              title: 'HOÁ ĐƠN OFFLINE',
+              orderNo: bill.clientOrderId.slice(0, 8),
+              lines: bill.lines.map((l) => ({
+                name: l.name,
+                qty: l.qty,
+                lineTotal: l.unitPrice * l.qty,
+              })),
+              grandTotal: bill.clientGrandTotal,
+              payments: bill.payments,
+            },
+          }),
+        });
+        setMsg('Đã lưu bill offline, đã gửi lệnh in LAN. Sẽ đồng bộ khi có mạng.');
+      } catch {
+        setMsg('Đã lưu bill offline. Máy in LAN chưa nhận lệnh; sẽ đồng bộ khi có mạng.');
+      }
+      setPaying(false);
       return;
     }
     const order = await api<Order>('/pos/orders', {
@@ -252,10 +313,12 @@ export default function PosPage() {
     if (cashPart > 0) payments.push({ method: 'CASH', amount: cashPart, tendered: cashTendered || cashPart });
     const paid = await api<Order>(`/pos/orders/${order.id}/pay`, {
       method: 'POST',
-      body: JSON.stringify({ idempotencyKey, payments, clientGrandTotal: grand }),
+      body: JSON.stringify({ idempotencyKey: `${idempotencyKey}:pay`, payments, clientGrandTotal: grand }),
     });
     await persistCart([]);
+    setCartKey(crypto.randomUUID());
     setPayOpen(false);
+    setPaying(false);
     setMsg(`Đã thanh toán ${paid.orderNo}`);
   }
 
@@ -287,7 +350,20 @@ export default function PosPage() {
   }
 
   async function recall(id: string) {
-    await api(`/pos/orders/${id}/recall`, { method: 'POST' });
+    const order = await api<Order>(`/pos/orders/${id}/recall`, { method: 'POST' });
+    const next: CartLine[] = order.lines.map((line) => ({
+      key: crypto.randomUUID(),
+      menuItemId: line.menuItemId,
+      variantId: line.variantId ?? '',
+      optionIds: line.options.map((o) => o.optionId),
+      qty: line.qty,
+      name: line.itemName,
+      size: line.variantName ?? '',
+      optionLabel: line.options.map((o) => o.nameSnapshot).join(', '),
+      unitPrice: Number(line.unitPrice),
+    }));
+    await persistCart(next);
+    setCartKey(crypto.randomUUID());
     setMsg('Đã gọi lại đơn treo');
     await loadHeld();
   }
@@ -302,6 +378,24 @@ export default function PosPage() {
     }
   }
 
+  async function voidBill(id: string) {
+    await api(`/pos/orders/${id}/void`, {
+      method: 'POST',
+      body: JSON.stringify({ type: 'VOID', reasonText: voidReason, managerPin: voidPin, prepStatus: voidPrep }),
+    });
+    setMsg('Đã huỷ bill');
+    await searchBills();
+  }
+
+  async function cancelBill(id: string) {
+    await api(`/pos/orders/${id}/cancel`, {
+      method: 'POST',
+      body: JSON.stringify({ reasonText: voidReason || 'Huỷ đơn mở' }),
+    });
+    setMsg('Đã huỷ đơn mở');
+    await searchBills();
+  }
+
   async function closeShift() {
     if (!shift) return;
     await syncQueue();
@@ -312,6 +406,7 @@ export default function PosPage() {
     };
     await api(`/pos/shifts/${shift.id}/close`, { method: 'POST', body: JSON.stringify(payload) });
     setShift(null);
+    localStorage.removeItem(`fnb_shift_${branchId}`);
     setMsg('Đã đóng ca');
   }
 
@@ -425,13 +520,28 @@ export default function PosPage() {
 
       {tab === 'bills' && (
         <section className="card p-6">
+          <div className="grid gap-2 mb-3">
+            <input className="input" placeholder="Lý do huỷ" value={voidReason} onChange={(e) => setVoidReason(e.target.value)} />
+            <input className="input" placeholder="PIN quản lý" value={voidPin} onChange={(e) => setVoidPin(e.target.value)} />
+            <select className="input" value={voidPrep} onChange={(e) => setVoidPrep(e.target.value as 'QUEUED' | 'IN_PROGRESS' | 'DONE')}>
+              <option value="QUEUED">Chưa pha</option>
+              <option value="IN_PROGRESS">Đang pha</option>
+              <option value="DONE">Đã pha xong</option>
+            </select>
+          </div>
           <div className="flex gap-2">
             <input className="input" placeholder="Tìm số bill" value={q} onChange={(e) => setQ(e.target.value)} />
             <button className="btn btn-primary" onClick={() => searchBills().catch((e) => setMsg(e.message))}>Tìm</button>
           </div>
           {bills.map((b) => (
-            <div key={b.id} className="py-3 border-b" style={{ borderColor: 'var(--border)' }}>
+            <div key={b.id} className="py-3 border-b flex items-center justify-between gap-2" style={{ borderColor: 'var(--border)' }}>
               <div className="font-extrabold">{b.orderNo} · {b.status} · {vnd(b.grandTotal)}</div>
+              {b.status === 'PAID' && (
+                <button className="btn" onClick={() => voidBill(b.id).catch((e) => setMsg(e.message))}>Huỷ bill</button>
+              )}
+              {(b.status === 'OPEN' || b.status === 'HELD') && (
+                <button className="btn" onClick={() => cancelBill(b.id).catch((e) => setMsg(e.message))}>Huỷ đơn</button>
+              )}
             </div>
           ))}
         </section>
@@ -491,7 +601,7 @@ export default function PosPage() {
             <p className="mt-2 font-extrabold">Tiền thừa: {vnd(change)}</p>
             <div className="flex gap-2 mt-4">
               <button className="btn" onClick={() => setPayOpen(false)}>Huỷ</button>
-              <button className="btn btn-primary" onClick={() => checkout(!online).catch((e) => setMsg(e.message))}>Xác nhận</button>
+              <button className="btn btn-primary" disabled={paying} onClick={() => checkout(!online).catch((e) => { setPaying(false); setMsg(e.message); })}>{paying ? 'Đang gửi...' : 'Xác nhận'}</button>
             </div>
           </div>
         </div>

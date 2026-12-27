@@ -1,6 +1,10 @@
 import { IsEmail, IsOptional, IsString, IsUUID, Length, Matches } from 'class-validator';
 
 export class LoginDto {
+  @IsString()
+  @Length(2, 40)
+  tenantCode!: string;
+
   @IsEmail()
   email!: string;
 
@@ -21,7 +25,26 @@ export class PinLoginDto {
   @Matches(/^\d{4,6}$/)
   pin!: string;
 
-  @IsOptional()
   @IsUUID()
-  employeeId?: string;
+  employeeId!: string;
+
+  @IsUUID()
+  deviceId!: string;
+
+  @IsString()
+  @Length(16, 128)
+  deviceToken!: string;
+}
+
+export class RegisterPosDeviceDto {
+  @IsString()
+  @Length(2, 40)
+  tenantCode!: string;
+
+  @IsUUID()
+  branchId!: string;
+
+  @IsString()
+  @Length(1, 80)
+  name!: string;
 }

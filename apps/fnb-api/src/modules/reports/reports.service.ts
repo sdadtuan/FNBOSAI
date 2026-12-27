@@ -7,7 +7,7 @@ import { addDays, businessDate, zonedParts } from '../../common/business-day';
 import { toCsv, toExcelXml } from '../../common/export-safe';
 
 export const REVENUE_METHOD =
-  'Doanh thu = tổng grandTotal của bill PAID trong kỳ, trừ bill REFUNDED. Bill VOIDED không tính. grandTotal đã gồm VAT và đã trừ giảm giá. VAT = taxTotal; giảm giá = discountTotal; hoàn tiền = grandTotal bill REFUNDED. Ngày theo timezone và giờ cắt ngày kinh doanh của chi nhánh.';
+  'Doanh thu = tổng grandTotal của bill đã thanh toán (PAID hoặc đã hoàn) theo ngày thanh toán, trừ từng khoản hoàn theo ngày duyệt hoàn. Mỗi khoản hoàn chỉ trừ một lần. Bill VOIDED không tính. grandTotal đã gồm VAT và đã trừ giảm giá. Ngày theo timezone và giờ cắt ngày kinh doanh của chi nhánh.';
 
 type RangeQuery = {
   branchId?: string;
@@ -63,7 +63,19 @@ export class ReportsService {
           lte: new Date(`${windowTo}T23:59:59.999Z`),
         },
       },
-      include: { payments: true },
+      include: { payments: true, voids: true },
+    });
+    const refundRows = await this.prisma.orderVoidRefund.findMany({
+      where: {
+        tenantId: user.tenantId,
+        type: 'REFUND',
+        order: { ...this.branchFilter(user, query.branchId) },
+        approvedAt: {
+          gte: new Date(`${windowFrom}T00:00:00.000Z`),
+          lte: new Date(`${windowTo}T23:59:59.999Z`),
+        },
+      },
+      include: { order: true },
     });
 
     const inRange = (order: (typeof orders)[number], from: string, to: string) => {
@@ -79,16 +91,23 @@ export class ReportsService {
     const prevFrom = addDays(prevTo, -(spanDays - 1));
     const previous = orders.filter((o) => inRange(o, prevFrom, prevTo));
 
-    const summarize = (rows: typeof orders) => {
-      const paid = rows.filter((o) => o.status === 'PAID');
-      const refunded = rows.filter((o) => o.status === 'REFUNDED');
-      const revenue = paid.reduce((s, o) => s + toNumber(o.grandTotal), 0);
-      const refunds = refunded.reduce((s, o) => s + toNumber(o.grandTotal), 0);
+    const refundsIn = (from: string, to: string) =>
+      refundRows.filter((row) => {
+        const branch = branchMap.get(row.order.branchId);
+        if (!branch) return false;
+        const day = businessDate(row.approvedAt, branch.timezone, branch.businessDayCutoff);
+        return day >= from && day <= to;
+      });
+
+    const summarize = (rows: typeof orders, from: string, to: string) => {
+      const sold = rows.filter((o) => o.status === 'PAID' || o.status === 'REFUNDED');
+      const revenue = sold.reduce((s, o) => s + toNumber(o.grandTotal), 0);
+      const refunds = refundsIn(from, to).reduce((s, row) => s + toNumber(row.amount), 0);
       return {
-        bills: paid.length,
+        bills: sold.length,
         revenue: revenue - refunds,
-        vat: paid.reduce((s, o) => s + toNumber(o.taxTotal), 0),
-        discount: paid.reduce((s, o) => s + toNumber(o.discountTotal), 0),
+        vat: sold.reduce((s, o) => s + toNumber(o.taxTotal), 0),
+        discount: sold.reduce((s, o) => s + toNumber(o.discountTotal), 0),
         refunds,
         voided: rows.filter((o) => o.status === 'VOIDED').length,
       };
@@ -96,7 +115,7 @@ export class ReportsService {
 
     const groupBy = query.groupBy || 'day';
     const buckets = new Map<string, { key: string; revenue: number; bills: number; vat: number; discount: number }>();
-    for (const order of current.filter((o) => o.status === 'PAID')) {
+    for (const order of current.filter((o) => o.status === 'PAID' || o.status === 'REFUNDED')) {
       const branch = branchMap.get(order.branchId)!;
       let key = businessDate(order.paidAt!, branch.timezone, branch.businessDayCutoff);
       if (groupBy === 'hour') key = `${key} ${String(zonedParts(order.paidAt!, branch.timezone).hour).padStart(2, '0')}:00`;
@@ -126,8 +145,8 @@ export class ReportsService {
       to: query.to,
       previousFrom: prevFrom,
       previousTo: prevTo,
-      current: summarize(current),
-      previous: summarize(previous),
+      current: summarize(current, query.from, query.to),
+      previous: summarize(previous, prevFrom, prevTo),
       groups: [...buckets.values()].sort((a, b) => a.key.localeCompare(b.key)),
     };
   }
@@ -289,17 +308,19 @@ export class ReportsService {
           return day >= query.from && day <= query.to;
         })
         .map((shift) => {
-        const paidOrders = new Set(shift.orders.filter((o) => o.status === 'PAID').map((o) => o.id));
-        const refunded = shift.orders.filter((o) => o.status === 'REFUNDED' || o.status === 'VOIDED');
+        const paidOrders = new Set(
+          shift.orders.filter((o) => o.status === 'PAID' || o.status === 'REFUNDED' || o.status === 'VOIDED').map((o) => o.id),
+        );
+        const refunded = shift.orders.filter((o) => o.status === 'REFUNDED' || o.status === 'VOIDED' || toNumber(o.refundedTotal) > 0);
         const cashSales = shift.payments
           .filter((p) => p.method === 'CASH' && paidOrders.has(p.orderId))
-          .reduce((s, p) => s + toNumber(p.amount) - toNumber(p.changeAmount), 0);
+          .reduce((s, p) => s + toNumber(p.amount), 0);
         const vietqr = shift.payments
           .filter((p) => p.method === 'BANK_QR' && paidOrders.has(p.orderId))
           .reduce((s, p) => s + toNumber(p.amount), 0);
         const cashIn = shift.cashMovements.filter((m) => m.type === 'IN').reduce((s, m) => s + toNumber(m.amount), 0);
         const cashOut = shift.cashMovements.filter((m) => m.type === 'OUT').reduce((s, m) => s + toNumber(m.amount), 0);
-        const refunds = refunded.reduce((s, o) => s + toNumber(o.grandTotal), 0);
+        const refunds = refunded.reduce((s, o) => s + toNumber(o.refundedTotal || o.grandTotal), 0);
         const expected = toNumber(shift.openingCash) + cashSales + cashIn - cashOut;
         return {
           shiftId: shift.id,

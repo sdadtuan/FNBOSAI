@@ -4,6 +4,7 @@ import { PassportStrategy } from '@nestjs/passport';
 import { ExtractJwt, Strategy } from 'passport-jwt';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { AuthUser } from '../../../common/types';
+import { requireJwtSecret } from '../../../common/secrets';
 
 @Injectable()
 export class JwtStrategy extends PassportStrategy(Strategy) {
@@ -14,16 +15,16 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     super({
       jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(),
       ignoreExpiration: false,
-      secretOrKey: config.get<string>('JWT_SECRET') || 'change-me-fnbosai-jwt-dev-only',
+      secretOrKey: requireJwtSecret(),
     });
   }
 
-  async validate(payload: AuthUser): Promise<AuthUser> {
+  async validate(payload: AuthUser & { tokenVersion?: number }): Promise<AuthUser> {
     const employee = await this.prisma.employee.findFirst({
       where: { id: payload.sub, tenantId: payload.tenantId, isActive: true },
       include: { employeeBranches: true },
     });
-    if (!employee) {
+    if (!employee || employee.tokenVersion !== (payload.tokenVersion ?? 0)) {
       throw new UnauthorizedException('Phiên đăng nhập không hợp lệ');
     }
     return {

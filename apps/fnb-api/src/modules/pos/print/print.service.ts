@@ -3,8 +3,10 @@ import { PrintJobType, Prisma } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { AuditService } from '../../core/audit/audit.service';
 import { AuthUser } from '../../../common/types';
-import { assertBranchAccess } from '../../../common/branch-scope';
+import { assertBranchAccess, scopedBranchIds } from '../../../common/branch-scope';
 import { toNumber } from '../../../common/money';
+import { isLocalOrTest } from '../../../common/secrets';
+import { createHash } from 'crypto';
 
 @Injectable()
 export class PrintService {
@@ -23,6 +25,10 @@ export class PrintService {
       },
     });
     if (!order) throw new NotFoundException('Không tìm thấy đơn');
+    const existing = await this.prisma.printJob.count({
+      where: { tenantId, orderId, isReprint: false },
+    });
+    if (existing > 0) return this.listByOrder(tenantId, order.id);
 
     const printers = await this.prisma.printer.findMany({
       where: { tenantId, branchId: order.branchId, isActive: true },
@@ -145,7 +151,10 @@ export class PrintService {
     }
   }
 
-  listByOrder(tenantId: string, orderId: string) {
+  async listByOrder(tenantId: string, orderId: string, user?: AuthUser) {
+    const order = await this.prisma.order.findFirst({ where: { id: orderId, tenantId } });
+    if (!order) throw new NotFoundException('Không tìm thấy đơn');
+    if (user) assertBranchAccess(user, order.branchId);
     return this.prisma.printJob.findMany({
       where: { tenantId, orderId },
       orderBy: { createdAt: 'asc' },
@@ -154,10 +163,11 @@ export class PrintService {
 
   async list(user: AuthUser, branchId?: string) {
     if (branchId) assertBranchAccess(user, branchId);
+    const ids = scopedBranchIds(user);
     return this.prisma.printJob.findMany({
       where: {
         tenantId: user.tenantId,
-        ...(branchId ? { branchId } : {}),
+        ...(branchId ? { branchId } : ids ? { branchId: { in: ids } } : {}),
       },
       orderBy: { createdAt: 'desc' },
       take: 100,
@@ -206,6 +216,9 @@ export class PrintService {
   }
 
   async simulateFail(user: AuthUser, orderId: string) {
+    if (!isLocalOrTest()) {
+      throw new ForbiddenException('Giả lập lỗi in chỉ bật ở môi trường test/local');
+    }
     const order = await this.prisma.order.findFirst({
       where: { id: orderId, tenantId: user.tenantId },
     });
@@ -215,19 +228,26 @@ export class PrintService {
     return this.listByOrder(user.tenantId, orderId);
   }
 
-  assertBridgeToken(token?: string) {
-    const expected = process.env.PRINT_BRIDGE_TOKEN || 'change-me-print-bridge-dev-only';
-    if (!token || token !== expected) {
-      throw new ForbiddenException('Nguồn in không được xác thực');
-    }
+  async resolveBridge(token?: string) {
+    if (!token) throw new ForbiddenException('Nguồn in không được xác thực');
+    const hash = createHash('sha256').update(token).digest('hex');
+    const device = await this.prisma.device.findFirst({
+      where: { type: 'PRINT_BRIDGE', isActive: true, tokenHash: hash },
+    });
+    if (!device) throw new ForbiddenException('Nguồn in không được xác thực');
+    return device;
   }
 
   async pendingForBridge(token: string | undefined, branchId?: string) {
-    this.assertBridgeToken(token);
+    const device = await this.resolveBridge(token);
+    if (branchId && branchId !== device.branchId) {
+      throw new ForbiddenException('Token in không thuộc chi nhánh này');
+    }
     return this.prisma.printJob.findMany({
       where: {
+        tenantId: device.tenantId,
+        branchId: device.branchId,
         status: { in: ['QUEUED', 'FAILED'] },
-        ...(branchId ? { branchId } : {}),
       },
       orderBy: { createdAt: 'asc' },
       take: 50,
@@ -241,8 +261,10 @@ export class PrintService {
     error?: string,
     fallbackPrinterId?: string,
   ) {
-    this.assertBridgeToken(token);
-    const job = await this.prisma.printJob.findFirst({ where: { id: jobId } });
+    const device = await this.resolveBridge(token);
+    const job = await this.prisma.printJob.findFirst({
+      where: { id: jobId, tenantId: device.tenantId, branchId: device.branchId },
+    });
     if (!job) throw new NotFoundException('Không tìm thấy lệnh in');
     if (ok) {
       return this.prisma.printJob.update({

@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Inject,
   Injectable,
@@ -16,9 +17,10 @@ import {
 } from '../../../common/types';
 import { assertBranchAccess } from '../../../common/branch-scope';
 import { serializeDecimals, toDecimal, toNumber } from '../../../common/money';
-import { PricingService, LineInput } from '../pricing/pricing.service';
+import { PricingService, LineInput, QuotedLine } from '../pricing/pricing.service';
 import { ShiftsService } from '../shifts/shifts.service';
 import { PrintService } from '../print/print.service';
+import { OutboxWorker } from '../print/outbox.worker';
 import { InventoryService } from '../../inventory/inventory.service';
 import { COST_VIEW_ROLES } from '../../../common/types';
 import { PAYMENT_PAID_HOOK, PaymentPaidHook } from '../payments/payment-hook';
@@ -40,6 +42,7 @@ export class OrdersService {
     private readonly pricing: PricingService,
     private readonly shifts: ShiftsService,
     private readonly print: PrintService,
+    private readonly outbox: OutboxWorker,
     @Inject(PAYMENT_PAID_HOOK) private readonly paidHook: PaymentPaidHook,
     private readonly inventory: InventoryService,
   ) {}
@@ -73,13 +76,21 @@ export class OrdersService {
       where: { id: lineId, orderId, tenantId: user.tenantId },
     });
     if (!line) throw new NotFoundException('Không tìm thấy dòng món');
+    const rank = { QUEUED: 0, IN_PROGRESS: 1, DONE: 2 };
+    if (
+      order.status === 'PAID' &&
+      user.roleCode === 'CASHIER' &&
+      rank[prepStatus] < rank[line.prepStatus]
+    ) {
+      throw new ForbiddenException('Thu ngân không được hạ trạng thái pha chế của bill đã thanh toán');
+    }
     await this.prisma.orderLine.update({ where: { id: lineId }, data: { prepStatus } });
     return this.get(user, order.id);
   }
 
   async list(user: AuthUser, branchId: string, q?: string, status?: string) {
     assertBranchAccess(user, branchId);
-    return this.prisma.order.findMany({
+    const rows = await this.prisma.order.findMany({
       where: {
         tenantId: user.tenantId,
         branchId,
@@ -97,10 +108,25 @@ export class OrdersService {
       orderBy: { createdAt: 'desc' },
       take: 50,
     });
+    if (COST_VIEW_ROLES.includes(user.roleCode)) return rows;
+    return rows.map((order) => ({
+      ...order,
+      lines: order.lines.map((l) => ({ ...l, costTotal: undefined, bomSnapshot: undefined })),
+    }));
   }
 
   async create(user: AuthUser, dto: CreateOrderDto) {
     assertBranchAccess(user, dto.branchId);
+    const requestHash = createHash('sha256').update(JSON.stringify(dto)).digest('hex');
+    const cached = await this.prisma.idempotencyKey.findFirst({
+      where: { tenantId: user.tenantId, endpoint: 'POST /pos/orders', key: dto.idempotencyKey },
+    });
+    if (cached) {
+      if (cached.requestHash !== requestHash) {
+        throw new ConflictException('Idempotency key đã dùng cho nội dung khác');
+      }
+      return cached.responseJson;
+    }
     const existing = await this.prisma.order.findFirst({
       where: {
         tenantId: user.tenantId,
@@ -108,28 +134,101 @@ export class OrdersService {
       },
       include: this.include,
     });
-    if (existing) return existing;
+    if (existing) {
+      if (existing.idempotencyKey === dto.idempotencyKey && existing.orderType !== dto.orderType) {
+        throw new ConflictException('Idempotency key đã dùng cho nội dung khác');
+      }
+      return existing;
+    }
 
     const shift = await this.shifts.requireOpenShift(user.tenantId, dto.branchId);
     const orderNo = await this.nextOrderNo(user.tenantId, dto.branchId);
-    const order = await this.prisma.order.create({
+    const quoted: QuotedLine[] = [];
+    for (const line of dto.lines ?? []) {
+      quoted.push(await this.pricing.quoteLine(user.tenantId, dto.branchId, line));
+    }
+    let orderId: string;
+    try {
+      orderId = await this.prisma.$transaction(async (tx) => {
+        const createdOrder = await tx.order.create({
+          data: {
+            tenantId: user.tenantId,
+            branchId: dto.branchId,
+            shiftId: shift.id,
+            orderNo,
+            clientOrderId: dto.clientOrderId,
+            idempotencyKey: dto.idempotencyKey,
+            orderType: dto.orderType,
+            createdById: user.sub,
+          },
+        });
+        for (const line of quoted) {
+          await tx.orderLine.create({
+            data: {
+              tenantId: user.tenantId,
+              orderId: createdOrder.id,
+              menuItemId: line.menuItemId,
+              variantId: line.variantId,
+              itemName: line.itemName,
+              variantName: line.variantName,
+              qty: line.qty,
+              unitPrice: toDecimal(line.unitPrice),
+              lineTotal: toDecimal(line.lineTotal),
+              note: line.note,
+              options: {
+                create: line.options.map((o) => ({
+                  tenantId: user.tenantId,
+                  optionId: o.optionId,
+                  groupName: o.groupName,
+                  nameSnapshot: o.nameSnapshot,
+                  priceDelta: toDecimal(o.priceDelta),
+                })),
+              },
+            },
+          });
+        }
+        return createdOrder.id;
+      });
+    } catch (err) {
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+        for (let i = 0; i < 20; i++) {
+          const raced = await this.prisma.order.findFirst({
+            where: {
+              tenantId: user.tenantId,
+              OR: [{ idempotencyKey: dto.idempotencyKey }, { clientOrderId: dto.clientOrderId }],
+            },
+            include: this.include,
+          });
+          if (raced && (raced.status !== 'OPEN' || raced.lines.length >= quoted.length)) {
+            return raced;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        const raced = await this.prisma.order.findFirst({
+          where: {
+            tenantId: user.tenantId,
+            OR: [{ idempotencyKey: dto.idempotencyKey }, { clientOrderId: dto.clientOrderId }],
+          },
+          include: this.include,
+        });
+        if (raced) return raced;
+      }
+      throw err;
+    }
+    await this.recalc(user.tenantId, orderId);
+    const created = await this.get(user, orderId);
+    await this.prisma.idempotencyKey.create({
       data: {
         tenantId: user.tenantId,
-        branchId: dto.branchId,
-        shiftId: shift.id,
-        orderNo,
-        clientOrderId: dto.clientOrderId,
-        idempotencyKey: dto.idempotencyKey,
-        orderType: dto.orderType,
-        createdById: user.sub,
+        key: dto.idempotencyKey,
+        endpoint: 'POST /pos/orders',
+        orderId,
+        requestHash,
+        responseJson: serializeDecimals(created) as Prisma.InputJsonValue,
+        expiresAt: new Date(Date.now() + 7 * 24 * 3600 * 1000),
       },
     });
-    if (dto.lines?.length) {
-      for (const line of dto.lines) {
-        await this.addLine(user, order.id, line);
-      }
-    }
-    return this.get(user, order.id);
+    return created;
   }
 
   async update(user: AuthUser, id: string, dto: UpdateOrderDto) {
@@ -144,28 +243,35 @@ export class OrdersService {
   async addLine(user: AuthUser, orderId: string, input: LineInput) {
     const order = await this.requireMutable(user, orderId);
     const quoted = await this.pricing.quoteLine(user.tenantId, order.branchId, input);
-    await this.prisma.orderLine.create({
-      data: {
-        tenantId: user.tenantId,
-        orderId,
-        menuItemId: quoted.menuItemId,
-        variantId: quoted.variantId,
-        itemName: quoted.itemName,
-        variantName: quoted.variantName,
-        qty: quoted.qty,
-        unitPrice: toDecimal(quoted.unitPrice),
-        lineTotal: toDecimal(quoted.lineTotal),
-        note: quoted.note,
-        options: {
-          create: quoted.options.map((o) => ({
-            tenantId: user.tenantId,
-            optionId: o.optionId,
-            groupName: o.groupName,
-            nameSnapshot: o.nameSnapshot,
-            priceDelta: toDecimal(o.priceDelta),
-          })),
+    await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM orders WHERE id = ${orderId} AND tenant_id = ${user.tenantId} FOR UPDATE`;
+      const locked = await tx.order.findFirst({ where: { id: orderId, tenantId: user.tenantId } });
+      if (!locked || (locked.status !== 'OPEN' && locked.status !== 'HELD')) {
+        throw new BadRequestException('Bill đã thanh toán không được sửa');
+      }
+      await tx.orderLine.create({
+        data: {
+          tenantId: user.tenantId,
+          orderId,
+          menuItemId: quoted.menuItemId,
+          variantId: quoted.variantId,
+          itemName: quoted.itemName,
+          variantName: quoted.variantName,
+          qty: quoted.qty,
+          unitPrice: toDecimal(quoted.unitPrice),
+          lineTotal: toDecimal(quoted.lineTotal),
+          note: quoted.note,
+          options: {
+            create: quoted.options.map((o) => ({
+              tenantId: user.tenantId,
+              optionId: o.optionId,
+              groupName: o.groupName,
+              nameSnapshot: o.nameSnapshot,
+              priceDelta: toDecimal(o.priceDelta),
+            })),
+          },
         },
-      },
+      });
     });
     await this.recalc(user.tenantId, orderId);
     return this.get(user, orderId);
@@ -173,24 +279,38 @@ export class OrdersService {
 
   async updateLine(user: AuthUser, orderId: string, lineId: string, input: LineInput) {
     await this.requireMutable(user, orderId);
-    const line = await this.prisma.orderLine.findFirst({
-      where: { id: lineId, orderId, tenantId: user.tenantId },
+    await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM orders WHERE id = ${orderId} AND tenant_id = ${user.tenantId} FOR UPDATE`;
+      const locked = await tx.order.findFirst({ where: { id: orderId, tenantId: user.tenantId } });
+      if (!locked || (locked.status !== 'OPEN' && locked.status !== 'HELD')) {
+        throw new BadRequestException('Bill đã thanh toán không được sửa');
+      }
+      const line = await tx.orderLine.findFirst({
+        where: { id: lineId, orderId, tenantId: user.tenantId },
+      });
+      if (!line) throw new NotFoundException('Không tìm thấy dòng món');
+      await tx.orderLineOption.deleteMany({
+        where: { tenantId: user.tenantId, orderLineId: lineId },
+      });
+      await tx.orderLine.delete({ where: { id: lineId } });
     });
-    if (!line) throw new NotFoundException('Không tìm thấy dòng món');
-    await this.prisma.orderLineOption.deleteMany({
-      where: { tenantId: user.tenantId, orderLineId: lineId },
-    });
-    await this.prisma.orderLine.delete({ where: { id: lineId } });
     return this.addLine(user, orderId, input);
   }
 
   async removeLine(user: AuthUser, orderId: string, lineId: string) {
     await this.requireMutable(user, orderId);
-    const line = await this.prisma.orderLine.findFirst({
-      where: { id: lineId, orderId, tenantId: user.tenantId },
+    await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM orders WHERE id = ${orderId} AND tenant_id = ${user.tenantId} FOR UPDATE`;
+      const locked = await tx.order.findFirst({ where: { id: orderId, tenantId: user.tenantId } });
+      if (!locked || (locked.status !== 'OPEN' && locked.status !== 'HELD')) {
+        throw new BadRequestException('Bill đã thanh toán không được sửa');
+      }
+      const line = await tx.orderLine.findFirst({
+        where: { id: lineId, orderId, tenantId: user.tenantId },
+      });
+      if (!line) throw new NotFoundException('Không tìm thấy dòng món');
+      await tx.orderLine.delete({ where: { id: lineId } });
     });
-    if (!line) throw new NotFoundException('Không tìm thấy dòng món');
-    await this.prisma.orderLine.delete({ where: { id: lineId } });
     await this.recalc(user.tenantId, orderId);
     return this.get(user, orderId);
   }
@@ -238,6 +358,7 @@ export class OrdersService {
       where: { id },
       data: {
         discountTotal: toDecimal(amount),
+        discountPercent: dto.percent ?? null,
         discountReason: dto.reason,
         discountApprovedBy: approvedBy,
       },
@@ -255,12 +376,20 @@ export class OrdersService {
     return this.get(user, id);
   }
 
-  async pay(user: AuthUser, id: string, dto: PayOrderDto) {
-    const requestHash = createHash('sha256').update(JSON.stringify(dto)).digest('hex');
+  async pay(user: AuthUser, id: string, dto: PayOrderDto, opts?: { fromSync?: boolean }) {
+    if (dto.offline && !opts?.fromSync) {
+      throw new BadRequestException('Chỉ luồng đồng bộ offline của máy chủ được đánh dấu offline');
+    }
+    const requestHash = createHash('sha256').update(JSON.stringify({ id, ...dto })).digest('hex');
     const cached = await this.prisma.idempotencyKey.findFirst({
-      where: { tenantId: user.tenantId, key: dto.idempotencyKey },
+      where: { tenantId: user.tenantId, endpoint: 'POST /pos/orders/:id/pay', key: dto.idempotencyKey },
     });
-    if (cached) return cached.responseJson;
+    if (cached) {
+      if (cached.requestHash !== requestHash || (cached.orderId && cached.orderId !== id)) {
+        throw new ConflictException('Idempotency key đã dùng cho nội dung khác');
+      }
+      return cached.responseJson;
+    }
 
     const order = await this.get(user, id);
     if (order.status === 'PAID') {
@@ -273,18 +402,32 @@ export class OrdersService {
     await this.recalc(user.tenantId, id);
     const fresh = await this.get(user, id);
     if (!fresh.lines.length) throw new BadRequestException('Đơn chưa có món');
+    if (opts?.fromSync && toNumber(fresh.grandTotal) <= 0) {
+      throw new BadRequestException('Đơn đồng bộ chưa có tổng tiền hợp lệ');
+    }
+    this.assertDiscountAtPay(user, fresh);
 
     const grandTotal = toNumber(fresh.grandTotal);
-    this.assertPayments(dto.payments, grandTotal, Boolean(dto.offline));
-
+    const offline = Boolean(opts?.fromSync);
+    const collected = dto.payments.reduce((s, p) => s + p.amount, 0);
     const mismatch =
       dto.clientGrandTotal != null && Math.round(dto.clientGrandTotal) !== grandTotal;
+    if (offline && mismatch) {
+      this.assertPayments(dto.payments, collected, true);
+    } else {
+      this.assertPayments(dto.payments, grandTotal, offline);
+    }
 
     const paid = await this.prisma.$transaction(async (tx) => {
       const again = await tx.idempotencyKey.findFirst({
-        where: { tenantId: user.tenantId, key: dto.idempotencyKey },
+        where: { tenantId: user.tenantId, endpoint: 'POST /pos/orders/:id/pay', key: dto.idempotencyKey },
       });
-      if (again) return again.responseJson;
+      if (again) {
+        if (again.requestHash !== requestHash) {
+          throw new ConflictException('Idempotency key đã dùng cho nội dung khác');
+        }
+        return again.responseJson;
+      }
 
       await tx.$queryRaw`SELECT id FROM orders WHERE id = ${id} AND tenant_id = ${user.tenantId} FOR UPDATE`;
       const locked = await tx.order.findFirst({
@@ -323,7 +466,7 @@ export class OrdersService {
         branchId: locked.branchId,
         orderId: locked.id,
         shiftId: locked.shiftId,
-        offline: Boolean(dto.offline),
+        offline,
       });
 
       if (mismatch) {
@@ -334,6 +477,7 @@ export class OrdersService {
             detailJson: {
               clientGrandTotal: dto.clientGrandTotal,
               serverGrandTotal: grandTotal,
+              collectedAmount: collected,
             },
           },
         });
@@ -347,6 +491,8 @@ export class OrdersService {
         data: {
           tenantId: user.tenantId,
           key: dto.idempotencyKey,
+          endpoint: 'POST /pos/orders/:id/pay',
+          orderId: locked.id,
           requestHash,
           responseJson: serializeDecimals(result) as Prisma.InputJsonValue,
           expiresAt: new Date(Date.now() + 7 * 24 * 3600 * 1000),
@@ -355,7 +501,7 @@ export class OrdersService {
       return result;
     });
 
-    await this.print.enqueueForPaidOrder(id, user.tenantId);
+    await this.outbox.processPending();
     await this.audit.append({
       tenantId: user.tenantId,
       branchId: order.branchId,
@@ -369,6 +515,16 @@ export class OrdersService {
   }
 
   async sync(user: AuthUser, dto: SyncOrderDto) {
+    const requestHash = createHash('sha256').update(JSON.stringify(dto)).digest('hex');
+    const cached = await this.prisma.idempotencyKey.findFirst({
+      where: { tenantId: user.tenantId, endpoint: 'POST /pos/orders/sync', key: dto.idempotencyKey },
+    });
+    if (cached) {
+      if (cached.requestHash !== requestHash) {
+        throw new ConflictException('Idempotency key đã dùng cho nội dung khác');
+      }
+      return cached.responseJson;
+    }
     const existing = await this.prisma.order.findFirst({
       where: {
         tenantId: user.tenantId,
@@ -378,7 +534,7 @@ export class OrdersService {
     });
     if (existing?.status === 'PAID') return existing;
 
-    const created =
+    let created =
       existing ??
       (await this.create(user, {
         branchId: dto.branchId,
@@ -387,13 +543,51 @@ export class OrdersService {
         idempotencyKey: dto.idempotencyKey,
         lines: dto.lines,
       }));
+    if (
+      created &&
+      typeof created === 'object' &&
+      'id' in created &&
+      'status' in created &&
+      created.status === 'OPEN' &&
+      dto.lines?.length &&
+      (!('lines' in created) || !Array.isArray(created.lines) || created.lines.length < dto.lines.length)
+    ) {
+      for (const line of dto.lines.slice(Array.isArray(created.lines) ? created.lines.length : 0)) {
+        await this.addLine(user, String(created.id), line);
+      }
+      created = await this.get(user, String(created.id));
+    }
+    const createdId =
+      created && typeof created === 'object' && 'id' in created ? String(created.id) : '';
+    if (!createdId) throw new BadRequestException('Không tạo được đơn đồng bộ');
 
-    return this.pay(user, created.id, {
-      idempotencyKey: dto.idempotencyKey,
-      payments: dto.payments,
-      clientGrandTotal: dto.clientGrandTotal,
-      offline: true,
-    });
+    const paid = await this.pay(
+      user,
+      createdId,
+      {
+        idempotencyKey: `${dto.idempotencyKey}:pay`,
+        payments: dto.payments,
+        clientGrandTotal: dto.clientGrandTotal,
+        offline: true,
+      },
+      { fromSync: true },
+    );
+    try {
+      await this.prisma.idempotencyKey.create({
+        data: {
+          tenantId: user.tenantId,
+          key: dto.idempotencyKey,
+          endpoint: 'POST /pos/orders/sync',
+          orderId: createdId,
+          requestHash,
+          responseJson: serializeDecimals(paid) as Prisma.InputJsonValue,
+          expiresAt: new Date(Date.now() + 7 * 24 * 3600 * 1000),
+        },
+      });
+    } catch (err) {
+      if (!(err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002')) throw err;
+    }
+    return paid;
   }
 
   async voidOrRefund(user: AuthUser, id: string, dto: VoidOrderDto) {
@@ -412,33 +606,69 @@ export class OrdersService {
       order.branchId,
       dto.managerPin,
     );
-    const nextStatus = dto.type === 'REFUND' ? 'REFUNDED' : 'VOIDED';
+    if (!dto.prepStatus) {
+      throw new BadRequestException('Quản lý phải xác nhận trạng thái pha chế khi huỷ bill');
+    }
+    const grandTotal = toNumber(order.grandTotal);
+    const alreadyRefunded = toNumber(order.refundedTotal);
+    const amount = dto.amount ?? grandTotal - alreadyRefunded;
+    if (amount <= 0 || amount > grandTotal - alreadyRefunded) {
+      throw new BadRequestException('Số tiền hoàn không hợp lệ');
+    }
+    const partial = dto.type === 'REFUND' && amount < grandTotal - alreadyRefunded;
+    const nextStatus = partial ? 'PAID' : dto.type === 'REFUND' ? 'REFUNDED' : 'VOIDED';
+    const openShift = await this.shifts.requireOpenShift(user.tenantId, order.branchId);
     await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM orders WHERE id = ${id} AND tenant_id = ${user.tenantId} FOR UPDATE`;
+      const locked = await tx.order.findFirst({ where: { id, tenantId: user.tenantId } });
+      if (!locked || locked.status !== 'PAID') {
+        throw new BadRequestException('Chỉ huỷ/hoàn bill đã thanh toán');
+      }
       const already = await tx.orderVoidRefund.findFirst({
         where: { tenantId: user.tenantId, orderId: id },
       });
-      if (already) return;
+      if (already) {
+        throw new BadRequestException('Bill đã được huỷ hoặc hoàn');
+      }
       await tx.orderVoidRefund.create({
         data: {
           tenantId: user.tenantId,
           orderId: id,
           type: dto.type,
           reasonText: dto.reasonText,
-          amount: order.grandTotal,
+          amount: toDecimal(amount),
           requestedBy: user.sub,
           approvedBy: manager.id,
         },
       });
       await tx.order.update({
         where: { id },
-        data: { status: nextStatus },
+        data: { status: nextStatus, refundedTotal: toDecimal(alreadyRefunded + amount) },
       });
-      await this.inventory.reverseForVoid(tx, {
-        tenantId: user.tenantId,
-        branchId: order.branchId,
-        orderId: id,
-        actorId: manager.id,
+      await tx.orderLine.updateMany({
+        where: { tenantId: user.tenantId, orderId: id },
+        data: { prepStatus: dto.prepStatus },
       });
+      const cashPaid = order.payments.some((p) => p.method === 'CASH');
+      if (cashPaid) {
+        await tx.cashMovement.create({
+          data: {
+            tenantId: user.tenantId,
+            shiftId: openShift.id,
+            type: 'OUT',
+            amount: toDecimal(amount),
+            reason: `Hoàn bill ${order.orderNo}`,
+          },
+        });
+      }
+      if (!partial) {
+        await this.inventory.reverseForVoid(tx, {
+          tenantId: user.tenantId,
+          branchId: order.branchId,
+          orderId: id,
+          actorId: manager.id,
+        });
+      }
     });
     await this.audit.append({
       tenantId: user.tenantId,
@@ -492,6 +722,37 @@ export class OrdersService {
     }
   }
 
+  async cancel(user: AuthUser, id: string, reasonText: string) {
+    if (!reasonText?.trim()) throw new BadRequestException('Huỷ đơn bắt buộc có lý do');
+    const order = await this.requireMutable(user, id);
+    await this.prisma.order.update({ where: { id: order.id }, data: { status: 'CANCELLED' } });
+    await this.audit.append({
+      tenantId: user.tenantId,
+      branchId: order.branchId,
+      actorId: user.sub,
+      action: 'ORDER_CANCEL',
+      entityType: 'Order',
+      entityId: id,
+      afterJson: { reasonText },
+    });
+    return this.get(user, id);
+  }
+
+  private assertDiscountAtPay(
+    user: AuthUser,
+    order: { subtotal: unknown; discountTotal: unknown; discountApprovedBy: string | null },
+  ) {
+    const subtotal = toNumber(order.subtotal as never);
+    const discount = toNumber(order.discountTotal as never);
+    if (discount < 0 || discount > subtotal) {
+      throw new BadRequestException('Giảm giá không được vượt giá trị đơn');
+    }
+    const pct = subtotal ? (discount / subtotal) * 100 : 0;
+    if (user.roleCode === 'CASHIER' && pct > CASHIER_DISCOUNT_LIMIT_PCT && !order.discountApprovedBy) {
+      throw new ForbiddenException('Giảm giá vượt hạn mức, cần quản lý duyệt');
+    }
+  }
+
   private async requireMutable(user: AuthUser, id: string) {
     const order = await this.get(user, id);
     if (order.status !== 'OPEN' && order.status !== 'HELD') {
@@ -512,16 +773,17 @@ export class OrdersService {
       include: { lines: true },
     });
     const subtotal = order.lines.reduce((s, l) => s + toNumber(l.lineTotal), 0);
-    const totals = await this.pricing.totals(
-      tenantId,
-      order.branchId,
-      subtotal,
-      toNumber(order.discountTotal),
-    );
+    let discount = toNumber(order.discountTotal);
+    if (order.discountPercent != null) {
+      discount = Math.round((subtotal * order.discountPercent) / 100);
+    }
+    discount = Math.min(Math.max(0, discount), subtotal);
+    const totals = await this.pricing.totals(tenantId, order.branchId, subtotal, discount);
     await this.prisma.order.update({
       where: { id: orderId },
       data: {
         subtotal: toDecimal(totals.subtotal),
+        discountTotal: toDecimal(discount),
         taxTotal: toDecimal(totals.taxTotal),
         grandTotal: toDecimal(totals.grandTotal),
       },

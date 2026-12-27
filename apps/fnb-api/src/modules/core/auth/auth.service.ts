@@ -4,14 +4,18 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
+import { createHash, randomBytes, randomUUID } from 'crypto';
 import * as bcrypt from 'bcrypt';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { AuthUser } from '../../../common/types';
-import { LoginDto, PinLoginDto } from './dto';
+import { LoginDto, PinLoginDto, RegisterPosDeviceDto } from './dto';
 
 const PIN_MAX_FAILS = 5;
 const PIN_LOCK_MINUTES = 15;
+function rateMax() {
+  return process.env.NODE_ENV === 'test' ? 5000 : 20;
+}
 
 @Injectable()
 export class AuthService {
@@ -21,25 +25,59 @@ export class AuthService {
     private readonly audit: AuditService,
   ) {}
 
-  private sign(user: AuthUser) {
+  private sign(user: AuthUser, tokenVersion: number) {
     return this.jwt.sign({
       sub: user.sub,
       tenantId: user.tenantId,
       roleCode: user.roleCode,
       branchIds: user.branchIds,
+      tokenVersion,
     });
   }
 
+  async registerPosDevice(dto: RegisterPosDeviceDto, ip?: string) {
+    await this.assertRate(`ip:${ip || 'unknown'}:device`);
+    const tenant = await this.prisma.tenant.findUnique({ where: { code: dto.tenantCode } });
+    if (!tenant || tenant.status !== 'ACTIVE') {
+      throw new UnauthorizedException('Mã thương hiệu không hợp lệ');
+    }
+    const branch = await this.prisma.branch.findFirst({
+      where: { id: dto.branchId, tenantId: tenant.id, status: 'ACTIVE' },
+    });
+    if (!branch) throw new UnauthorizedException('Chi nhánh không hợp lệ');
+    const token = randomBytes(24).toString('hex');
+    const device = await this.prisma.device.create({
+      data: {
+        tenantId: tenant.id,
+        branchId: branch.id,
+        name: dto.name,
+        type: 'POS',
+        tokenHash: createHash('sha256').update(token).digest('hex'),
+      },
+    });
+    return { deviceId: device.id, deviceToken: token };
+  }
+
   async login(dto: LoginDto, ip?: string) {
+    await this.assertRate(`ip:${ip || 'unknown'}:pwd`);
+    await this.assertRate(`pwd:${dto.tenantCode}:${dto.email.toLowerCase()}`);
+    const tenant = await this.prisma.tenant.findUnique({ where: { code: dto.tenantCode } });
+    if (!tenant || tenant.status !== 'ACTIVE') {
+      throw new UnauthorizedException('Email hoặc mật khẩu không đúng');
+    }
     const employee = await this.prisma.employee.findFirst({
-      where: { email: dto.email, isActive: true },
+      where: { tenantId: tenant.id, email: dto.email, isActive: true },
       include: { employeeBranches: true, tenant: true },
     });
-    if (!employee?.passwordHash || employee.tenant.status !== 'ACTIVE') {
+    if (!employee?.passwordHash) {
       throw new UnauthorizedException('Email hoặc mật khẩu không đúng');
+    }
+    if (employee.passwordLockedUntil && employee.passwordLockedUntil > new Date()) {
+      throw new ForbiddenException('Tài khoản tạm khoá do nhập sai mật khẩu nhiều lần');
     }
     const ok = await bcrypt.compare(dto.password, employee.passwordHash);
     if (!ok) {
+      await this.registerPasswordFailure(employee.id);
       await this.audit.append({
         tenantId: employee.tenantId,
         actorId: employee.id,
@@ -50,6 +88,10 @@ export class AuthService {
       });
       throw new UnauthorizedException('Email hoặc mật khẩu không đúng');
     }
+    await this.prisma.employee.update({
+      where: { id: employee.id },
+      data: { passwordFailedAttempts: 0, passwordLockedUntil: null },
+    });
     const user: AuthUser = {
       sub: employee.id,
       tenantId: employee.tenantId,
@@ -65,7 +107,7 @@ export class AuthService {
       ipAddress: ip,
     });
     return {
-      accessToken: this.sign(user),
+      accessToken: this.sign(user, employee.tokenVersion),
       user: {
         id: employee.id,
         fullName: employee.fullName,
@@ -118,6 +160,9 @@ export class AuthService {
   }
 
   async pinLogin(dto: PinLoginDto, ip?: string) {
+    await this.assertRate(`ip:${ip || 'unknown'}:pin`);
+    await this.assertRate(`branch:${dto.branchId}:pin`);
+    await this.assertRate(`device:${dto.deviceId}:pin`);
     const tenant = await this.prisma.tenant.findUnique({ where: { code: dto.tenantCode } });
     if (!tenant || tenant.status !== 'ACTIVE') {
       throw new UnauthorizedException('Mã thương hiệu không hợp lệ');
@@ -128,54 +173,41 @@ export class AuthService {
     if (!branch) {
       throw new UnauthorizedException('Chi nhánh không hợp lệ');
     }
+    await this.assertRegisteredDevice(tenant.id, branch.id, dto.deviceId, dto.deviceToken);
 
-    const candidates = await this.prisma.employee.findMany({
+    const matched = await this.prisma.employee.findFirst({
       where: {
+        id: dto.employeeId,
         tenantId: tenant.id,
         isActive: true,
         pinHash: { not: null },
         employeeBranches: { some: { branchId: branch.id, tenantId: tenant.id } },
-        ...(dto.employeeId ? { id: dto.employeeId } : {}),
       },
       include: { employeeBranches: true },
     });
-
-    if (dto.employeeId && candidates.length === 0) {
+    if (!matched) {
       throw new UnauthorizedException('Nhân viên không thuộc chi nhánh này');
     }
 
-    let matched = null as (typeof candidates)[number] | null;
-    for (const emp of candidates) {
-      if (emp.pinHash && (await bcrypt.compare(dto.pin, emp.pinHash))) {
-        matched = emp;
-        break;
-      }
-    }
-
-    const target =
-      matched ??
-      (dto.employeeId ? candidates[0] : null);
-
-    if (target?.pinLockedUntil && target.pinLockedUntil > new Date()) {
+    if (matched.pinLockedUntil && matched.pinLockedUntil > new Date()) {
       await this.audit.append({
         tenantId: tenant.id,
         branchId: branch.id,
-        actorId: target.id,
+        actorId: matched.id,
         action: 'PIN_LOGIN_LOCKED',
         entityType: 'Employee',
-        entityId: target.id,
+        entityId: matched.id,
         ipAddress: ip,
-        afterJson: { pinLockedUntil: target.pinLockedUntil.toISOString() },
+        afterJson: { pinLockedUntil: matched.pinLockedUntil.toISOString() },
       });
       throw new ForbiddenException(
-        `PIN đã bị khoá đến ${target.pinLockedUntil.toLocaleString('vi-VN')}. Vui lòng thử lại sau hoặc nhờ quản lý mở khoá.`,
+        `PIN đã bị khoá đến ${matched.pinLockedUntil.toLocaleString('vi-VN')}. Vui lòng thử lại sau hoặc nhờ quản lý mở khoá.`,
       );
     }
 
-    if (!matched) {
-      if (target) {
-        await this.registerPinFailure(target, branch.id, ip);
-      }
+    const pinOk = matched.pinHash ? await bcrypt.compare(dto.pin, matched.pinHash) : false;
+    if (!pinOk) {
+      await this.registerPinFailure(matched, branch.id, ip);
       throw new UnauthorizedException('PIN không đúng');
     }
 
@@ -200,7 +232,7 @@ export class AuthService {
       ipAddress: ip,
     });
     return {
-      accessToken: this.sign(user),
+      accessToken: this.sign(user, matched.tokenVersion),
       user: {
         id: matched.id,
         fullName: matched.fullName,
@@ -214,23 +246,61 @@ export class AuthService {
     };
   }
 
+  async assertRegisteredDevice(tenantId: string, branchId: string, deviceId: string, deviceToken: string) {
+    const hash = createHash('sha256').update(deviceToken).digest('hex');
+    const device = await this.prisma.device.findFirst({
+      where: { id: deviceId, tenantId, branchId, type: 'POS', isActive: true, tokenHash: hash },
+    });
+    if (!device) {
+      throw new ForbiddenException('Chỉ đăng nhập PIN trên thiết bị đã đăng ký');
+    }
+    return device;
+  }
+
+  async verifyManagerPinLimited(tenantId: string, branchId: string, pin: string, ip?: string) {
+    await this.assertRate(`ip:${ip || 'unknown'}:mgr`);
+    await this.assertRate(`branch:${branchId}:mgr`);
+    const managers = await this.prisma.employee.findMany({
+      where: {
+        tenantId,
+        isActive: true,
+        pinHash: { not: null },
+        roleCode: { in: ['OWNER', 'CHAIN_MANAGER', 'BRANCH_MANAGER'] },
+        employeeBranches: { some: { branchId, tenantId } },
+      },
+    });
+    for (const emp of managers) {
+      if (emp.pinLockedUntil && emp.pinLockedUntil > new Date()) continue;
+      if (emp.pinHash && (await bcrypt.compare(pin, emp.pinHash))) {
+        await this.prisma.employee.update({
+          where: { id: emp.id },
+          data: { pinFailedAttempts: 0, pinLockedUntil: null },
+        });
+        return emp;
+      }
+    }
+    await this.bumpRate(`branch:${branchId}:mgr-fail`);
+    throw new ForbiddenException('PIN quản lý không đúng');
+  }
+
   private async registerPinFailure(
-    employee: { id: string; tenantId: string; pinFailedAttempts: number },
+    employee: { id: string; tenantId: string },
     branchId: string,
     ip?: string,
   ) {
-    const attempts = employee.pinFailedAttempts + 1;
+    const rows = await this.prisma.$queryRaw<Array<{ pin_failed_attempts: number; pin_locked_until: Date | null }>>`
+      UPDATE employees
+      SET pin_failed_attempts = pin_failed_attempts + 1,
+          pin_locked_until = CASE
+            WHEN pin_failed_attempts + 1 >= ${PIN_MAX_FAILS}
+            THEN NOW() + (${PIN_LOCK_MINUTES} || ' minutes')::interval
+            ELSE pin_locked_until
+          END
+      WHERE id = ${employee.id}
+      RETURNING pin_failed_attempts, pin_locked_until
+    `;
+    const attempts = Number(rows[0]?.pin_failed_attempts ?? PIN_MAX_FAILS);
     const locked = attempts >= PIN_MAX_FAILS;
-    const pinLockedUntil = locked
-      ? new Date(Date.now() + PIN_LOCK_MINUTES * 60 * 1000)
-      : null;
-    await this.prisma.employee.update({
-      where: { id: employee.id },
-      data: {
-        pinFailedAttempts: attempts,
-        pinLockedUntil,
-      },
-    });
     await this.audit.append({
       tenantId: employee.tenantId,
       branchId,
@@ -239,12 +309,60 @@ export class AuthService {
       entityType: 'Employee',
       entityId: employee.id,
       ipAddress: ip,
-      afterJson: { pinFailedAttempts: attempts, pinLockedUntil },
+      afterJson: { pinFailedAttempts: attempts, pinLockedUntil: rows[0]?.pin_locked_until },
     });
     if (locked) {
       throw new ForbiddenException(
         'Nhập sai PIN 5 lần liên tiếp. PIN bị khoá 15 phút.',
       );
     }
+  }
+
+  private async registerPasswordFailure(employeeId: string) {
+    await this.prisma.$executeRaw`
+      UPDATE employees
+      SET password_failed_attempts = password_failed_attempts + 1,
+          password_locked_until = CASE
+            WHEN password_failed_attempts + 1 >= ${PIN_MAX_FAILS}
+            THEN NOW() + (${PIN_LOCK_MINUTES} || ' minutes')::interval
+            ELSE password_locked_until
+          END
+      WHERE id = ${employeeId}
+    `;
+  }
+
+  private async assertRate(scope: string) {
+    const row = await this.prisma.authRateLimit.findUnique({ where: { scope } });
+    if (row?.lockedUntil && row.lockedUntil > new Date()) {
+      throw new ForbiddenException('Quá nhiều lần thử. Vui lòng đợi rồi thử lại.');
+    }
+    await this.bumpRate(scope);
+  }
+
+  private async bumpRate(scope: string) {
+    const id = randomUUID();
+    await this.prisma.$executeRaw`
+      INSERT INTO auth_rate_limits (id, scope, attempts, window_start)
+      VALUES (${id}, ${scope}, 1, NOW())
+      ON CONFLICT (scope) DO UPDATE SET
+        attempts = CASE
+          WHEN auth_rate_limits.window_start < NOW() - interval '15 minutes' THEN 1
+          ELSE auth_rate_limits.attempts + 1
+        END,
+        window_start = CASE
+          WHEN auth_rate_limits.window_start < NOW() - interval '15 minutes' THEN NOW()
+          ELSE auth_rate_limits.window_start
+        END,
+        locked_until = CASE
+          WHEN (
+            CASE
+              WHEN auth_rate_limits.window_start < NOW() - interval '15 minutes' THEN 1
+              ELSE auth_rate_limits.attempts + 1
+            END
+          ) >= ${rateMax()}
+          THEN NOW() + interval '15 minutes'
+          ELSE auth_rate_limits.locked_until
+        END
+    `;
   }
 }

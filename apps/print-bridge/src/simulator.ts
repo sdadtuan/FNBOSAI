@@ -2,7 +2,10 @@ import http from 'http';
 import { drain, enqueue, history, PrintJob } from './queue';
 
 const PORT = Number(process.env.PRINT_BRIDGE_PORT || 4110);
-const TOKEN = process.env.PRINT_BRIDGE_TOKEN || 'change-me-print-bridge-dev-only';
+const TOKEN = process.env.PRINT_BRIDGE_TOKEN ?? '';
+if (!TOKEN) {
+  throw new Error('PRINT_BRIDGE_TOKEN is required');
+}
 const API = process.env.PRINT_API_URL || 'http://localhost:4100';
 const SIMULATOR = process.env.PRINT_SIMULATOR !== '0';
 

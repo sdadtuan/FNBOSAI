@@ -22,15 +22,19 @@ export async function createApp(): Promise<INestApplication> {
   const { DecimalInterceptor } = await import('../src/common/decimal.interceptor');
   app.useGlobalInterceptors(new DecimalInterceptor());
   if (!process.env.PRINT_SIMULATOR) process.env.PRINT_SIMULATOR = '1';
+  if (!process.env.PRINT_BRIDGE_TOKEN) process.env.PRINT_BRIDGE_TOKEN = 'test-print-bridge-token';
+  if (!process.env.NODE_ENV) process.env.NODE_ENV = 'test';
   await app.init();
+  await app.get(PrismaService).authRateLimit.deleteMany();
   return app;
 }
 
 export async function login(app: INestApplication, email: string, password = 'Owner@123') {
   const request = (await import('supertest')).default;
+  const tenantCode = email.includes('tea-beta') ? 'TEA_BETA' : 'CAFE_ALPHA';
   const res = await request(app.getHttpServer())
     .post('/api/auth/login')
-    .send({ email, password })
+    .send({ email, password, tenantCode })
     .expect(201);
   return res.body as {
     accessToken: string;

@@ -63,14 +63,34 @@ export default function PinPage() {
     setPin((p) => (p.length >= 6 ? p : p + n));
   }
 
+  async function ensureDevice() {
+    const key = `fnb_device_${tenantCode}_${branchId}`;
+    const saved = localStorage.getItem(key);
+    if (saved) return JSON.parse(saved) as { deviceId: string; deviceToken: string };
+    const registered = await api<{ deviceId: string; deviceToken: string }>('/auth/pos-device', {
+      method: 'POST',
+      body: JSON.stringify({ tenantCode, branchId, name: 'POS quầy' }),
+    });
+    localStorage.setItem(key, JSON.stringify(registered));
+    return registered;
+  }
+
   async function submit() {
     if (!branchId || !employeeId || pin.length < 4) return;
     setMsg('');
     setOk(false);
     try {
+      const device = await ensureDevice();
       const res = await api<{ accessToken: string; user: SessionUser }>('/auth/pin-login', {
         method: 'POST',
-        body: JSON.stringify({ tenantCode, branchId, employeeId, pin }),
+        body: JSON.stringify({
+          tenantCode,
+          branchId,
+          employeeId,
+          pin,
+          deviceId: device.deviceId,
+          deviceToken: device.deviceToken,
+        }),
       });
       setSession(res.accessToken, { ...res.user, branchId: branchId } as SessionUser);
       setOk(true);

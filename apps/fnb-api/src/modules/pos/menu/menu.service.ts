@@ -644,8 +644,15 @@ export class MenuService {
       };
     });
 
+    const setting = await this.prisma.branchSetting.findFirst({
+      where: { tenantId: user.tenantId, branchId },
+    });
     return {
       branch: { id: branch.id, code: branch.code, name: branch.name },
+      pricing: {
+        vatPercent: setting?.vatPercent ?? 8,
+        roundingUnit: setting?.roundingUnit ?? 1000,
+      },
       categories: categories.map((cat) => ({
         id: cat.id,
         name: cat.name,

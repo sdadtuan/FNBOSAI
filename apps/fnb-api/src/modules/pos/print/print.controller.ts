@@ -19,7 +19,7 @@ export class PrintJobsController {
     @Query('orderId') orderId?: string,
     @Query('branchId') branchId?: string,
   ) {
-    if (orderId) return this.print.listByOrder(user.tenantId, orderId);
+    if (orderId) return this.print.listByOrder(user.tenantId, orderId, user);
     return this.print.list(user, branchId);
   }
 
