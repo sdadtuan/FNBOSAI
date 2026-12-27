@@ -265,6 +265,7 @@ export class InventoryService {
       branchId: string;
       supplierName: string;
       docNo?: string;
+      idempotencyKey?: string;
       lines: {
         ingredientId: string;
         qty: number;
@@ -276,6 +277,19 @@ export class InventoryService {
     },
   ) {
     assertBranchAccess(user, dto.branchId);
+    if (dto.idempotencyKey) {
+      const cached = await this.prisma.idempotencyKey.findFirst({
+        where: { tenantId: user.tenantId, key: dto.idempotencyKey },
+      });
+      if (cached) return cached.responseJson;
+    }
+    if (dto.docNo) {
+      const existing = await this.prisma.stockDoc.findFirst({
+        where: { tenantId: user.tenantId, docNo: dto.docNo },
+        include: { lines: true },
+      });
+      if (existing) return existing;
+    }
     const posted = await this.prisma.$transaction(async (tx) => {
       const wh = await this.defaultWarehouse(user.tenantId, dto.branchId, tx);
       const lines = [];
@@ -324,6 +338,17 @@ export class InventoryService {
       entityType: 'StockDoc',
       entityId: posted.id,
     });
+    if (dto.idempotencyKey) {
+      await this.prisma.idempotencyKey.create({
+        data: {
+          tenantId: user.tenantId,
+          key: dto.idempotencyKey,
+          requestHash: dto.idempotencyKey,
+          responseJson: posted as unknown as Prisma.InputJsonValue,
+          expiresAt: new Date(Date.now() + 7 * 24 * 3600 * 1000),
+        },
+      });
+    }
     return posted;
   }
 
@@ -393,7 +418,9 @@ export class InventoryService {
     });
     if (!count) throw new NotFoundException('Không tìm thấy phiếu kiểm kê');
     assertBranchAccess(user, count.warehouse.branchId);
-    if (count.status === 'APPROVED') throw new BadRequestException('Phiếu kiểm kê đã duyệt');
+    if (count.status === 'APPROVED') {
+      return { countId: count.id, doc: null, replayed: true };
+    }
     const diffs = count.lines
       .map((l) => ({
         ingredientId: l.ingredientId,

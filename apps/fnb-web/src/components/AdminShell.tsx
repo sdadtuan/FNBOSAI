@@ -12,6 +12,8 @@ const NAV = [
   { href: '/admin/options', label: 'Tuỳ chọn', c1: '#FF3D7F', c2: '#FF6B4A' },
   { href: '/admin/printers', label: 'Máy in', c1: '#2563EB', c2: '#06B6D4' },
   { href: '/admin/inventory', label: 'Kho', c1: '#16A34A', c2: '#84CC16' },
+  { href: '/admin/reports', label: 'Báo cáo', c1: '#F59E0B', c2: '#EF4444' },
+  { href: '/admin/audit', label: 'Audit', c1: '#6366F1', c2: '#06B6D4' },
 ];
 
 export function AdminShell({ children, title }: { children: React.ReactNode; title: string }) {
@@ -47,7 +49,7 @@ export function AdminShell({ children, title }: { children: React.ReactNode; tit
         <div className="w-[54px] h-[54px] rounded-[19px] grid place-items-center font-extrabold" style={{ background: 'var(--g-brand)' }}>F</div>
         <div className="text-[12px] font-extrabold tracking-wide">FNBOSAI</div>
         <nav className="flex flex-col gap-3 w-full items-center mt-2">
-          {NAV.map((item) => {
+          {NAV.filter((item) => item.href !== '/admin/audit' || user.roleCode !== 'CASHIER').map((item) => {
             const active = pathname === item.href;
             return (
               <Link key={item.href} href={item.href} className="flex flex-col items-center gap-1 w-[84px] text-[11px] font-bold" style={{ color: active ? '#fff' : 'rgba(255,255,255,.62)' }}>

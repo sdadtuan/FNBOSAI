@@ -70,7 +70,7 @@ export default function InventoryPage() {
   const [ingForm, setIngForm] = useState({ sku: '', name: '', baseUnit: 'ML', minQty: 0 });
   const [unitForm, setUnitForm] = useState({ ingredientId: '', name: 'Thùng', factorToBase: 1000 });
   const [bomForm, setBomForm] = useState({ menuItemId: '', variantId: '', ingredientId: '', qtyBase: 10, wastePct: 0 });
-  const [receipt, setReceipt] = useState({ supplierName: '', docNo: '', ingredientId: '', qty: 1, unitName: 'Thùng', unitCost: 100000, lotNo: '', expiryDate: '' });
+  const [receipt, setReceipt] = useState({ supplierName: '', docNo: '', ingredientId: '', qty: 1, unitName: 'Thùng', unitCost: 100000, lotNo: '', expiryDate: '', idempotencyKey: '' });
   const [countQty, setCountQty] = useState<Record<string, number>>({});
   const [pendingCountId, setPendingCountId] = useState('');
   const [waste, setWaste] = useState({ ingredientId: '', qtyBase: 1, reason: '' });
@@ -238,12 +238,15 @@ export default function InventoryPage() {
         <form className="card p-5 max-w-xl" onSubmit={(e) => {
           e.preventDefault();
           void run(async () => {
+            const idempotencyKey = receipt.idempotencyKey || crypto.randomUUID();
+            setReceipt((prev) => ({ ...prev, idempotencyKey }));
             await api('/inventory/receipts', {
               method: 'POST',
               body: JSON.stringify({
                 branchId,
                 supplierName: receipt.supplierName,
                 docNo: receipt.docNo || undefined,
+                idempotencyKey,
                 lines: [{
                   ingredientId: receipt.ingredientId,
                   qty: receipt.qty,
@@ -254,6 +257,7 @@ export default function InventoryPage() {
                 }],
               }),
             });
+            setReceipt((prev) => ({ ...prev, idempotencyKey: '' }));
           }, 'Đã nhập kho và cập nhật giá bình quân');
         }}>
           <h2 className="text-xl font-extrabold mb-3">Nhập kho</h2>

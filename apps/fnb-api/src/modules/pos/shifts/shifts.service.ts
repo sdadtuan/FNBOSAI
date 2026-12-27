@@ -110,7 +110,7 @@ export class ShiftsService {
       where: { id: shiftId, tenantId },
     });
     const payments = await this.prisma.payment.findMany({
-      where: { tenantId, shiftId, method: 'CASH', status: 'PAID' },
+      where: { tenantId, shiftId, method: 'CASH', status: 'PAID', order: { status: 'PAID' } },
     });
     const moves = await this.prisma.cashMovement.findMany({
       where: { tenantId, shiftId },

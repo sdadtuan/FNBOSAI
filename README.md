@@ -1,6 +1,6 @@
-# FNBOSAI — Đợt 1 / Bước 3
+# FNBOSAI — Đợt 1 / Bước 4
 
-Nền tảng POS & quản trị chuỗi F&B Multi-Tenant SaaS. Bước này gồm POS, thanh toán, ca/quỹ, in ấn và kho/BOM trừ tự động khi thanh toán.
+Nền tảng POS & quản trị chuỗi F&B Multi-Tenant SaaS. Bước này gồm POS, kho/BOM, báo cáo doanh thu & Food Cost %, đối soát quỹ, audit log và kiểm thử đa tenant.
 
 ## Cổng & cơ sở dữ liệu (độc lập)
 
@@ -27,8 +27,9 @@ cp apps/fnb-web/.env.example apps/fnb-web/.env.local
 npm install
 
 # 4. Migration + seed (2 tenant CAFE_ALPHA, TEA_BETA)
-npm run prisma:migrate --workspace=fnb-api
-npm run prisma:seed --workspace=fnb-api
+# Migration/seed dùng user owner `fnbosai`. API runtime dùng `fnbosai_app`.
+DATABASE_URL=postgresql://fnbosai:fnbosai_dev@localhost:5434/fnbosai_dev?schema=public npm run prisma:migrate --workspace=fnb-api
+DATABASE_URL=postgresql://fnbosai:fnbosai_dev@localhost:5434/fnbosai_dev?schema=public npm run prisma:seed --workspace=fnb-api
 
 # 5. Chạy API + Web (2 terminal riêng)
 npm run start:dev --workspace=fnb-api
@@ -57,6 +58,8 @@ Trình duyệt chỉ gọi `/api` cùng origin cổng **3201**; Next rewrite san
 - API health: http://localhost:4100/api/health  
 - Print Bridge simulator: http://localhost:4110/health
 - Kho & BOM: http://localhost:3201/admin/inventory
+- Báo cáo: http://localhost:3201/admin/reports
+- Audit log: http://localhost:3201/admin/audit
 
 ## Bill đã thanh toán trước Bước 3
 
@@ -83,4 +86,14 @@ npx tsc --noEmit -p apps/fnb-api
 npx tsc --noEmit -p apps/fnb-web
 npx tsc --noEmit -p apps/print-bridge
 npm run test --workspace=fnb-api
+npm run test --workspace=fnb-web
 ```
+
+## Cách tính báo cáo Đợt 1
+
+- Doanh thu = tổng `grandTotal` bill `PAID` trừ bill `REFUNDED`. Bill `VOIDED` không tính.
+- `grandTotal` đã gồm VAT và đã trừ giảm giá. VAT = `taxTotal`; giảm giá = `discountTotal`; hoàn tiền = `grandTotal` bill `REFUNDED`.
+- Ngày báo cáo theo `timezone` và `businessDayCutoff` của chi nhánh.
+- Food Cost % = giá vốn snapshot BOM lúc bán / doanh thu dòng món. Bill trước Bước 3 thiếu snapshot được đánh dấu thiếu dữ liệu, không coi giá vốn = 0.
+- Nhập–Xuất–Tồn lấy từ thẻ kho. Hao hụt tách riêng. Phiếu hao hụt phân loại lại sau huỷ/hoàn không trừ kho lần hai.
+- Đối soát quỹ theo ca: tiền đầu ca + tiền mặt bill còn `PAID` + thu − chi; VietQR và hoàn tiền ghi riêng.

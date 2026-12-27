@@ -1,3 +1,5 @@
+import { shouldRetryRequest } from './api-retry';
+
 const API = '';
 
 export type SessionUser = {
@@ -53,7 +55,7 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
     } catch (err) {
       lastError = err;
       const network = err instanceof TypeError || (err instanceof Error && /failed to fetch/i.test(err.message));
-      if (!network || attempt === 3) break;
+      if (!network || attempt === 3 || !shouldRetryRequest(init.method, init.body)) break;
       await new Promise((r) => setTimeout(r, 200 * attempt));
     }
   }

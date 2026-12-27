@@ -225,6 +225,9 @@ model AuditLog {
 
   @@index([tenantId])
   @@index([tenantId, createdAt])
+  @@index([tenantId, branchId, createdAt])
+  @@index([tenantId, actorId, createdAt])
+  @@index([tenantId, action, createdAt])
   @@index([tenantId, entityType, entityId])
   @@map("audit_logs")
 }
@@ -573,6 +576,7 @@ model Shift {
 
   @@index([tenantId])
   @@index([tenantId, branchId, status])
+  @@index([tenantId, branchId, openedAt])
   @@map("shifts")
 }
 
@@ -647,6 +651,8 @@ model Order {
   @@unique([tenantId, orderNo])
   @@index([tenantId])
   @@index([tenantId, branchId, createdAt])
+  @@index([tenantId, branchId, paidAt])
+  @@index([tenantId, status, paidAt])
   @@index([tenantId, shiftId, status])
   @@map("orders")
 }
@@ -713,6 +719,8 @@ model Payment {
   shift  Shift  @relation(fields: [shiftId], references: [id])
 
   @@index([tenantId])
+  @@index([tenantId, branchId, paidAt])
+  @@index([tenantId, shiftId, method])
   @@index([tenantId, orderId])
   @@map("payments")
 }
@@ -1050,6 +1058,7 @@ model StockLedger {
   ingredient Ingredient @relation(fields: [ingredientId], references: [id])
 
   @@index([tenantId])
+  @@index([tenantId, warehouseId, createdAt])
   @@index([tenantId, warehouseId, ingredientId, createdAt])
   @@map("stock_ledger")
 }

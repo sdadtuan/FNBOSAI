@@ -93,6 +93,7 @@ export class InventoryController {
     branchId: string;
     supplierName: string;
     docNo?: string;
+    idempotencyKey?: string;
     lines: { ingredientId: string; qty: number; unitName: string; unitCost: number; lotNo?: string; expiryDate?: string }[];
   }) {
     return this.inventory.receive(user, dto);

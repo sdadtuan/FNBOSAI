@@ -252,7 +252,7 @@ export default function PosPage() {
     if (cashPart > 0) payments.push({ method: 'CASH', amount: cashPart, tendered: cashTendered || cashPart });
     const paid = await api<Order>(`/pos/orders/${order.id}/pay`, {
       method: 'POST',
-      body: JSON.stringify({ idempotencyKey: crypto.randomUUID(), payments, clientGrandTotal: grand }),
+      body: JSON.stringify({ idempotencyKey, payments, clientGrandTotal: grand }),
     });
     await persistCart([]);
     setPayOpen(false);

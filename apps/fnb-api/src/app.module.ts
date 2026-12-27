@@ -5,6 +5,7 @@ import { AuditModule } from './modules/core/audit/audit.module';
 import { CoreModule } from './modules/core/core.module';
 import { PosModule } from './modules/pos/pos.module';
 import { InventoryModule } from './modules/inventory/inventory.module';
+import { ReportsModule } from './modules/reports/reports.module';
 import { HrmModule } from './modules/hrm/hrm.module';
 import { FinanceModule } from './modules/finance/finance.module';
 import { BusinessModule } from './modules/business/business.module';
@@ -19,6 +20,7 @@ import { HealthController } from './health.controller';
     CoreModule,
     PosModule,
     InventoryModule,
+    ReportsModule,
     HrmModule,
     FinanceModule,
     BusinessModule,

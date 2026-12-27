@@ -62,3 +62,16 @@ export const COST_VIEW_ROLES: RoleCode[] = [
   'WAREHOUSE',
   'ACCOUNTANT_HR',
 ];
+export const REPORT_VIEW_ROLES: RoleCode[] = [
+  'OWNER',
+  'CHAIN_MANAGER',
+  'BRANCH_MANAGER',
+  'ACCOUNTANT_HR',
+  'CASHIER',
+];
+export const AUDIT_VIEW_ROLES: RoleCode[] = [
+  'OWNER',
+  'CHAIN_MANAGER',
+  'BRANCH_MANAGER',
+  'ACCOUNTANT_HR',
+];
