@@ -1,0 +1,22 @@
+services:
+  fnbosai-db:
+    image: postgres:15
+    container_name: fnbosai_dev
+    restart: unless-stopped
+    ports:
+      - "5434:5432"
+    environment:
+      POSTGRES_USER: fnbosai
+      POSTGRES_PASSWORD: fnbosai_dev
+      POSTGRES_DB: fnbosai_dev
+    volumes:
+      - fnbosai_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fnbosai -d fnbosai_dev"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+volumes:
+  fnbosai_pgdata:

@@ -1,0 +1,85 @@
+'use client';
+
+import Link from 'next/link';
+import { usePathname, useRouter } from 'next/navigation';
+import { useEffect, useState } from 'react';
+import { clearSession, getUser, SessionUser } from '@/lib/api';
+
+const NAV = [
+  { href: '/admin/branches', label: 'Chi nhánh', c1: '#00C896', c2: '#0EA5E9' },
+  { href: '/admin/employees', label: 'Nhân viên', c1: '#7C3AED', c2: '#C026D3' },
+  { href: '/admin/menu', label: 'Thực đơn', c1: '#FF6B4A', c2: '#FFB800' },
+  { href: '/admin/options', label: 'Tuỳ chọn', c1: '#FF3D7F', c2: '#FF6B4A' },
+  { href: '/admin/printers', label: 'Máy in', c1: '#2563EB', c2: '#06B6D4' },
+];
+
+export function AdminShell({ children, title }: { children: React.ReactNode; title: string }) {
+  const pathname = usePathname();
+  const router = useRouter();
+  const [user, setUser] = useState<SessionUser | null>(null);
+  const [dark, setDark] = useState(false);
+
+  useEffect(() => {
+    const u = getUser();
+    if (!u) {
+      router.replace('/login');
+      return;
+    }
+    setUser(u);
+    const theme = localStorage.getItem('fnb_theme') === 'dark';
+    setDark(theme);
+    document.documentElement.setAttribute('data-theme', theme ? 'dark' : 'light');
+  }, [router]);
+
+  function toggleTheme() {
+    const next = !dark;
+    setDark(next);
+    document.documentElement.setAttribute('data-theme', next ? 'dark' : 'light');
+    localStorage.setItem('fnb_theme', next ? 'dark' : 'light');
+  }
+
+  if (!user) return null;
+
+  return (
+    <div className="min-h-screen grid" style={{ gridTemplateColumns: '108px 1fr' }}>
+      <aside className="sticky top-0 h-screen px-3 py-4 flex flex-col items-center gap-4 text-white" style={{ background: 'var(--dock)' }}>
+        <div className="w-[54px] h-[54px] rounded-[19px] grid place-items-center font-extrabold" style={{ background: 'var(--g-brand)' }}>F</div>
+        <div className="text-[12px] font-extrabold tracking-wide">FNBOSAI</div>
+        <nav className="flex flex-col gap-3 w-full items-center mt-2">
+          {NAV.map((item) => {
+            const active = pathname === item.href;
+            return (
+              <Link key={item.href} href={item.href} className="flex flex-col items-center gap-1 w-[84px] text-[11px] font-bold" style={{ color: active ? '#fff' : 'rgba(255,255,255,.62)' }}>
+                <span
+                  className="w-[54px] h-[54px] rounded-[19px] grid place-items-center"
+                  style={{
+                    background: active ? `linear-gradient(135deg, ${item.c1}, ${item.c2})` : 'rgba(255,255,255,.07)',
+                    color: active ? '#fff' : item.c1,
+                  }}
+                >
+                  ●
+                </span>
+                {item.label}
+              </Link>
+            );
+          })}
+        </nav>
+        <button className="mt-auto text-xs font-bold" onClick={() => { clearSession(); router.push('/login'); }}>Đăng xuất</button>
+      </aside>
+      <div>
+        <header className="h-[76px] px-7 flex items-center gap-3 sticky top-0" style={{ background: 'color-mix(in srgb, var(--bg) 84%, transparent)', backdropFilter: 'blur(14px)' }}>
+          <div className="card px-4 py-2 rounded-full">
+            <b>{user.tenantName}</b>
+            <div className="text-xs" style={{ color: 'var(--text-3)' }}>{user.fullName} · {user.roleCode}</div>
+          </div>
+          <div className="flex-1" />
+          <button className="btn" onClick={toggleTheme}>{dark ? 'Sáng' : 'Tối'}</button>
+        </header>
+        <main className="px-7 pb-10">
+          <h1 className="text-3xl font-extrabold tracking-tight mb-5">{title}</h1>
+          {children}
+        </main>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,103 @@
+import { Injectable, NotFoundException } from '@nestjs/common';
+import { PrismaService } from '../../../prisma/prisma.service';
+import { AuditService } from '../audit/audit.service';
+import { AuthUser } from '../../../common/types';
+import { scopedBranchIds } from '../../../common/branch-scope';
+import { CreateBranchDto, UpdateBranchDto } from './dto';
+
+@Injectable()
+export class BranchesService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly audit: AuditService,
+  ) {}
+
+  async list(user: AuthUser) {
+    const ids = scopedBranchIds(user);
+    return this.prisma.branch.findMany({
+      where: {
+        tenantId: user.tenantId,
+        ...(ids ? { id: { in: ids } } : {}),
+      },
+      orderBy: { name: 'asc' },
+    });
+  }
+
+  async get(user: AuthUser, id: string) {
+    const branch = await this.prisma.branch.findFirst({
+      where: { id, tenantId: user.tenantId },
+    });
+    if (!branch) throw new NotFoundException('Không tìm thấy chi nhánh');
+    const ids = scopedBranchIds(user);
+    if (ids && !ids.includes(branch.id)) {
+      throw new NotFoundException('Không tìm thấy chi nhánh');
+    }
+    return branch;
+  }
+
+  async create(user: AuthUser, dto: CreateBranchDto) {
+    const branch = await this.prisma.branch.create({
+      data: {
+        tenantId: user.tenantId,
+        code: dto.code,
+        name: dto.name,
+        address: dto.address,
+        phone: dto.phone,
+        taxCode: dto.taxCode,
+        timezone: dto.timezone ?? 'Asia/Ho_Chi_Minh',
+        businessDayCutoff: dto.businessDayCutoff ?? '00:00',
+      },
+    });
+    await this.prisma.branchSetting.create({
+      data: { tenantId: user.tenantId, branchId: branch.id },
+    });
+    await this.audit.append({
+      tenantId: user.tenantId,
+      branchId: branch.id,
+      actorId: user.sub,
+      action: 'BRANCH_CREATE',
+      entityType: 'Branch',
+      entityId: branch.id,
+      afterJson: branch,
+    });
+    return branch;
+  }
+
+  async update(user: AuthUser, id: string, dto: UpdateBranchDto) {
+    const before = await this.get(user, id);
+    const branch = await this.prisma.branch.update({
+      where: { id: before.id },
+      data: dto,
+    });
+    await this.audit.append({
+      tenantId: user.tenantId,
+      branchId: branch.id,
+      actorId: user.sub,
+      action: 'BRANCH_UPDATE',
+      entityType: 'Branch',
+      entityId: branch.id,
+      beforeJson: before,
+      afterJson: branch,
+    });
+    return branch;
+  }
+
+  async remove(user: AuthUser, id: string) {
+    const before = await this.get(user, id);
+    const branch = await this.prisma.branch.update({
+      where: { id: before.id },
+      data: { status: 'INACTIVE' },
+    });
+    await this.audit.append({
+      tenantId: user.tenantId,
+      branchId: branch.id,
+      actorId: user.sub,
+      action: 'BRANCH_DEACTIVATE',
+      entityType: 'Branch',
+      entityId: branch.id,
+      beforeJson: before,
+      afterJson: branch,
+    });
+    return branch;
+  }
+}
