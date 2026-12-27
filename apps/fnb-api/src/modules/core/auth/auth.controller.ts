@@ -23,7 +23,11 @@ export class AuthController {
   }
 
   @Get('pin-context')
-  pinContext(@Query('tenantCode') tenantCode: string) {
-    return this.auth.pinContext(tenantCode);
+  pinContext(
+    @Query('tenantCode') tenantCode: string,
+    @Query('deviceId') deviceId?: string,
+    @Query('deviceToken') deviceToken?: string,
+  ) {
+    return this.auth.pinContext(tenantCode, deviceId, deviceToken);
   }
 }

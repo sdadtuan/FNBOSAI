@@ -61,13 +61,24 @@ export class OrdersService {
     });
     if (!order) throw new NotFoundException('Không tìm thấy đơn');
     assertBranchAccess(user, order.branchId);
-    if (!COST_VIEW_ROLES.includes(user.roleCode)) {
-      return {
-        ...order,
-        lines: order.lines.map((l) => ({ ...l, costTotal: undefined, bomSnapshot: undefined })),
-      };
-    }
-    return order;
+    return this.hideCost(user, order);
+  }
+
+  private hideCost<T>(user: AuthUser, payload: T): T {
+    if (!payload || COST_VIEW_ROLES.includes(user.roleCode)) return payload;
+    const strip = (value: unknown): unknown => {
+      if (Array.isArray(value)) return value.map(strip);
+      if (!value || typeof value !== 'object') return value;
+      if (value instanceof Date || value instanceof Prisma.Decimal) return value;
+      const row = value as Record<string, unknown>;
+      const next: Record<string, unknown> = {};
+      for (const [key, nested] of Object.entries(row)) {
+        if (key === 'costTotal' || key === 'bomSnapshot') continue;
+        next[key] = strip(nested);
+      }
+      return next;
+    };
+    return strip(payload) as T;
   }
 
   async setPrep(user: AuthUser, orderId: string, lineId: string, prepStatus: 'QUEUED' | 'IN_PROGRESS' | 'DONE') {
@@ -108,11 +119,7 @@ export class OrdersService {
       orderBy: { createdAt: 'desc' },
       take: 50,
     });
-    if (COST_VIEW_ROLES.includes(user.roleCode)) return rows;
-    return rows.map((order) => ({
-      ...order,
-      lines: order.lines.map((l) => ({ ...l, costTotal: undefined, bomSnapshot: undefined })),
-    }));
+    return this.hideCost(user, rows);
   }
 
   async create(user: AuthUser, dto: CreateOrderDto) {
@@ -125,7 +132,7 @@ export class OrdersService {
       if (cached.requestHash !== requestHash) {
         throw new ConflictException('Idempotency key đã dùng cho nội dung khác');
       }
-      return cached.responseJson;
+      return this.hideCost(user, cached.responseJson);
     }
     const existing = await this.prisma.order.findFirst({
       where: {
@@ -138,7 +145,7 @@ export class OrdersService {
       if (existing.idempotencyKey === dto.idempotencyKey && existing.orderType !== dto.orderType) {
         throw new ConflictException('Idempotency key đã dùng cho nội dung khác');
       }
-      return existing;
+      return this.hideCost(user, existing);
     }
 
     const shift = await this.shifts.requireOpenShift(user.tenantId, dto.branchId);
@@ -200,7 +207,7 @@ export class OrdersService {
             include: this.include,
           });
           if (raced && (raced.status !== 'OPEN' || raced.lines.length >= quoted.length)) {
-            return raced;
+            return this.hideCost(user, raced);
           }
           await new Promise((resolve) => setTimeout(resolve, 50));
         }
@@ -211,7 +218,7 @@ export class OrdersService {
           },
           include: this.include,
         });
-        if (raced) return raced;
+        if (raced) return this.hideCost(user, raced);
       }
       throw err;
     }
@@ -388,7 +395,7 @@ export class OrdersService {
       if (cached.requestHash !== requestHash || (cached.orderId && cached.orderId !== id)) {
         throw new ConflictException('Idempotency key đã dùng cho nội dung khác');
       }
-      return cached.responseJson;
+      return this.hideCost(user, cached.responseJson);
     }
 
     const order = await this.get(user, id);
@@ -501,7 +508,11 @@ export class OrdersService {
       return result;
     });
 
-    await this.outbox.processPending();
+    try {
+      await this.outbox.processPending();
+    } catch {
+      // Payment is already committed; the outbox worker retries unfinished print events.
+    }
     await this.audit.append({
       tenantId: user.tenantId,
       branchId: order.branchId,
@@ -511,7 +522,7 @@ export class OrdersService {
       entityId: id,
       afterJson: { grandTotal, mismatch },
     });
-    return paid;
+    return this.hideCost(user, paid);
   }
 
   async sync(user: AuthUser, dto: SyncOrderDto) {
@@ -523,7 +534,7 @@ export class OrdersService {
       if (cached.requestHash !== requestHash) {
         throw new ConflictException('Idempotency key đã dùng cho nội dung khác');
       }
-      return cached.responseJson;
+      return this.hideCost(user, cached.responseJson);
     }
     const existing = await this.prisma.order.findFirst({
       where: {
@@ -532,7 +543,7 @@ export class OrdersService {
       },
       include: this.include,
     });
-    if (existing?.status === 'PAID') return existing;
+    if (existing?.status === 'PAID') return this.hideCost(user, existing);
 
     let created =
       existing ??
@@ -587,7 +598,7 @@ export class OrdersService {
     } catch (err) {
       if (!(err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002')) throw err;
     }
-    return paid;
+    return this.hideCost(user, paid);
   }
 
   async voidOrRefund(user: AuthUser, id: string, dto: VoidOrderDto) {

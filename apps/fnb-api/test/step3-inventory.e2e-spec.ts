@@ -147,8 +147,14 @@ describe('Step 3 inventory BOM deduct, void, isolation', () => {
     });
     const { paid } = await payMilkTea(2);
     expect(paid.status).toBe('PAID');
-    expect(Number(paid.lines[0].costTotal)).toBeGreaterThan(0);
-    expect(paid.lines[0].bomSnapshot).toBeTruthy();
+    expect(paid.lines[0].costTotal).toBeUndefined();
+    expect(paid.lines[0].bomSnapshot).toBeUndefined();
+    const ownerView = await request(app.getHttpServer())
+      .get(`/api/pos/orders/${paid.id}`)
+      .set({ Authorization: `Bearer ${betaOwnerToken}` })
+      .expect(200);
+    expect(Number(ownerView.body.lines[0].costTotal)).toBeGreaterThan(0);
+    expect(ownerView.body.lines[0].bomSnapshot).toBeTruthy();
     const teaAfter = await prisma.stockBalance.findFirstOrThrow({
       where: { warehouseId: wh.id, ingredientId: tea.id },
     });

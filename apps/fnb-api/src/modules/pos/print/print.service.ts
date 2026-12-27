@@ -10,12 +10,18 @@ import { createHash } from 'crypto';
 
 @Injectable()
 export class PrintService {
+  failNextEnqueue = false;
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
   ) {}
 
   async enqueueForPaidOrder(orderId: string, tenantId: string) {
+    if (this.failNextEnqueue && isLocalOrTest()) {
+      this.failNextEnqueue = false;
+      throw new Error('Không tạo được lệnh in');
+    }
     const order = await this.prisma.order.findFirst({
       where: { id: orderId, tenantId },
       include: {
@@ -121,7 +127,14 @@ export class PrintService {
       }
     }
 
-    await this.prisma.printJob.createMany({ data: jobs });
+    await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM orders WHERE id = ${order.id} AND tenant_id = ${tenantId} FOR UPDATE`;
+      const already = await tx.printJob.count({
+        where: { tenantId, orderId: order.id, isReprint: false },
+      });
+      if (already > 0) return;
+      await tx.printJob.createMany({ data: jobs });
+    });
     if (process.env.PRINT_SIMULATOR === '1') {
       await this.processSimulator(tenantId, order.id);
     }

@@ -121,7 +121,7 @@ export class AuthService {
     };
   }
 
-  async pinContext(tenantCode: string) {
+  async pinContext(tenantCode: string, deviceId?: string, deviceToken?: string) {
     const tenant = await this.prisma.tenant.findUnique({
       where: { code: tenantCode },
       include: {
@@ -135,27 +135,43 @@ export class AuthService {
     if (!tenant || tenant.status !== 'ACTIVE') {
       throw new UnauthorizedException('Mã thương hiệu không hợp lệ');
     }
-    const employees = await this.prisma.employee.findMany({
-      where: { tenantId: tenant.id, isActive: true, pinHash: { not: null } },
-      select: {
-        id: true,
-        fullName: true,
-        roleCode: true,
-        pinLockedUntil: true,
-        employeeBranches: { select: { branchId: true } },
-      },
-      orderBy: { fullName: 'asc' },
-    });
+    let employees: Array<{
+      id: string;
+      fullName: string;
+      roleCode: string;
+      branchIds: string[];
+      pinLockedUntil: Date | null;
+    }> = [];
+    if (deviceId && deviceToken) {
+      const hash = createHash('sha256').update(deviceToken).digest('hex');
+      const device = await this.prisma.device.findFirst({
+        where: { id: deviceId, tenantId: tenant.id, type: 'POS', isActive: true, tokenHash: hash },
+      });
+      if (device) {
+        const rows = await this.prisma.employee.findMany({
+          where: { tenantId: tenant.id, isActive: true, pinHash: { not: null } },
+          select: {
+            id: true,
+            fullName: true,
+            roleCode: true,
+            pinLockedUntil: true,
+            employeeBranches: { select: { branchId: true } },
+          },
+          orderBy: { fullName: 'asc' },
+        });
+        employees = rows.map((e) => ({
+          id: e.id,
+          fullName: e.fullName,
+          roleCode: e.roleCode,
+          branchIds: e.employeeBranches.map((b) => b.branchId),
+          pinLockedUntil: e.pinLockedUntil,
+        }));
+      }
+    }
     return {
       tenant: { code: tenant.code, name: tenant.name },
       branches: tenant.branches,
-      employees: employees.map((e) => ({
-        id: e.id,
-        fullName: e.fullName,
-        roleCode: e.roleCode,
-        branchIds: e.employeeBranches.map((b) => b.branchId),
-        pinLockedUntil: e.pinLockedUntil,
-      })),
+      employees,
     };
   }
 

@@ -26,12 +26,32 @@ export default function PinPage() {
   const [msg, setMsg] = useState('');
   const [ok, setOk] = useState(false);
 
+  async function ensureDevice(code: string, nextBranchId: string) {
+    const key = `fnb_device_${code}_${nextBranchId}`;
+    const saved = localStorage.getItem(key);
+    if (saved) return JSON.parse(saved) as { deviceId: string; deviceToken: string };
+    const registered = await api<{ deviceId: string; deviceToken: string }>('/auth/pos-device', {
+      method: 'POST',
+      body: JSON.stringify({ tenantCode: code, branchId: nextBranchId, name: 'POS quầy' }),
+    });
+    localStorage.setItem(key, JSON.stringify(registered));
+    return registered;
+  }
+
   async function loadContext(code = tenantCode) {
     setMsg('');
     try {
-      const data = await api<PinContext>(`/auth/pin-context?tenantCode=${encodeURIComponent(code)}`);
+      const base = await api<PinContext>(`/auth/pin-context?tenantCode=${encodeURIComponent(code)}`);
+      const nextBranchId = branchId && base.branches.some((b) => b.id === branchId) ? branchId : base.branches[0]?.id ?? '';
+      let data = base;
+      if (nextBranchId) {
+        const device = await ensureDevice(code, nextBranchId);
+        data = await api<PinContext>(
+          `/auth/pin-context?tenantCode=${encodeURIComponent(code)}&deviceId=${encodeURIComponent(device.deviceId)}&deviceToken=${encodeURIComponent(device.deviceToken)}`,
+        );
+      }
       setCtx(data);
-      setBranchId(data.branches[0]?.id ?? '');
+      setBranchId(nextBranchId);
     } catch (err) {
       setCtx(null);
       setMsg(err instanceof Error ? err.message : 'Không tải được thương hiệu');
@@ -63,24 +83,12 @@ export default function PinPage() {
     setPin((p) => (p.length >= 6 ? p : p + n));
   }
 
-  async function ensureDevice() {
-    const key = `fnb_device_${tenantCode}_${branchId}`;
-    const saved = localStorage.getItem(key);
-    if (saved) return JSON.parse(saved) as { deviceId: string; deviceToken: string };
-    const registered = await api<{ deviceId: string; deviceToken: string }>('/auth/pos-device', {
-      method: 'POST',
-      body: JSON.stringify({ tenantCode, branchId, name: 'POS quầy' }),
-    });
-    localStorage.setItem(key, JSON.stringify(registered));
-    return registered;
-  }
-
   async function submit() {
     if (!branchId || !employeeId || pin.length < 4) return;
     setMsg('');
     setOk(false);
     try {
-      const device = await ensureDevice();
+      const device = await ensureDevice(tenantCode, branchId);
       const res = await api<{ accessToken: string; user: SessionUser }>('/auth/pin-login', {
         method: 'POST',
         body: JSON.stringify({
@@ -119,7 +127,25 @@ export default function PinPage() {
             <input className="input" value={tenantCode} onChange={(e) => setTenantCode(e.target.value.toUpperCase())} />
             <button className="btn" type="button" onClick={() => loadContext()}>Tải</button>
           </div>
-          <select className="input" value={branchId} onChange={(e) => setBranchId(e.target.value)}>
+          <select
+            className="input"
+            value={branchId}
+            onChange={(e) => {
+              const next = e.target.value;
+              setBranchId(next);
+              void (async () => {
+                try {
+                  const device = await ensureDevice(tenantCode, next);
+                  const data = await api<PinContext>(
+                    `/auth/pin-context?tenantCode=${encodeURIComponent(tenantCode)}&deviceId=${encodeURIComponent(device.deviceId)}&deviceToken=${encodeURIComponent(device.deviceToken)}`,
+                  );
+                  setCtx(data);
+                } catch (err) {
+                  setMsg(err instanceof Error ? err.message : 'Không tải được danh sách nhân viên');
+                }
+              })();
+            }}
+          >
             {ctx?.branches.map((b) => (
               <option key={b.id} value={b.id}>{b.name}</option>
             ))}
