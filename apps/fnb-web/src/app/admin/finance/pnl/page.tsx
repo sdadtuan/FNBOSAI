@@ -59,7 +59,7 @@ export default function PnlPage() {
             <span className="badge">Food cost {pnl.foodCostPct.toFixed(1)}%</span>
             <span className="badge">Prime cost {pnl.primeCostPct.toFixed(1)}%</span>
             <span className="badge">Hoà vốn {vnd(pnl.breakEvenRevenue)}</span>
-            {pnl.laborProvisional && <span className="badge b-warn">Nhân sự tạm tính</span>}
+            {pnl.laborProvisional ? <span className="badge b-warn">Nhân sự tạm tính</span> : <span className="badge">Nhân sự đã chốt</span>}
           </div>
           <table>
             <thead><tr><th>Dòng</th><th>Khoản mục</th><th>Số tiền</th><th>%</th></tr></thead>
@@ -67,7 +67,7 @@ export default function PnlPage() {
               {pnl.lines.map((l) => (
                 <tr key={l.line}>
                   <td>{l.line}</td>
-                  <td>{l.name}{l.line === 6 ? ' (tạm tính)' : ''}</td>
+                  <td>{l.name}{l.line === 6 ? ` (${pnl.laborLabel || (pnl.laborProvisional ? 'tạm tính' : 'đã chốt')})` : ''}</td>
                   <td className="font-extrabold">{vnd(l.amount)}</td>
                   <td>{l.pct.toFixed(1)}%</td>
                 </tr>

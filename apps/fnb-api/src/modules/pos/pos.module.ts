@@ -19,10 +19,11 @@ import { PrintBridgeController, PrintJobsController } from './print/print.contro
 import { DevicesController } from './devices/devices.controller';
 import { InventoryModule } from '../inventory/inventory.module';
 import { AuthModule } from '../core/auth/auth.module';
+import { HrmModule } from '../hrm/hrm.module';
 import { OutboxWorker } from './print/outbox.worker';
 
 @Module({
-  imports: [InventoryModule, AuthModule],
+  imports: [InventoryModule, AuthModule, HrmModule],
   controllers: [
     CategoriesController,
     MenuItemsController,

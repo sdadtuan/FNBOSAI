@@ -8,6 +8,12 @@ import { clearSession, getUser, SessionUser } from '@/lib/api';
 const NAV = [
   { href: '/admin/branches', label: 'Chi nhánh', c1: '#00C896', c2: '#0EA5E9' },
   { href: '/admin/employees', label: 'Nhân viên', c1: '#7C3AED', c2: '#C026D3' },
+  { href: '/admin/hrm/profiles', label: 'Hồ sơ NS', c1: '#7C3AED', c2: '#A78BFA' },
+  { href: '/admin/hrm/roster', label: 'Lịch ca', c1: '#0EA5E9', c2: '#22D3EE' },
+  { href: '/admin/hrm/timesheets', label: 'Bảng công', c1: '#F59E0B', c2: '#FBBF24' },
+  { href: '/admin/hrm/pay-rules', label: 'Cấu hình lương', c1: '#DB2777', c2: '#F472B6' },
+  { href: '/admin/hrm/payroll', label: 'Bảng lương', c1: '#E11D48', c2: '#FB7185' },
+  { href: '/admin/hrm/labor-cost', label: 'Labor Cost', c1: '#059669', c2: '#34D399' },
   { href: '/admin/menu', label: 'Thực đơn', c1: '#FF6B4A', c2: '#FFB800' },
   { href: '/admin/options', label: 'Tuỳ chọn', c1: '#FF3D7F', c2: '#FF6B4A' },
   { href: '/admin/printers', label: 'Máy in', c1: '#2563EB', c2: '#06B6D4' },
@@ -26,6 +32,16 @@ const NAV = [
   { href: '/admin/reports', label: 'Báo cáo', c1: '#F59E0B', c2: '#EF4444' },
   { href: '/admin/audit', label: 'Audit', c1: '#6366F1', c2: '#06B6D4' },
 ];
+
+const SALARY_HREFS = new Set(['/admin/hrm/profiles', '/admin/hrm/pay-rules', '/admin/hrm/payroll']);
+const HRM_HREFS = new Set([
+  '/admin/hrm/profiles',
+  '/admin/hrm/roster',
+  '/admin/hrm/timesheets',
+  '/admin/hrm/pay-rules',
+  '/admin/hrm/payroll',
+  '/admin/hrm/labor-cost',
+]);
 
 const FINANCE_HREFS = new Set([
   '/admin/finance/categories',
@@ -75,6 +91,8 @@ export function AdminShell({ children, title }: { children: React.ReactNode; tit
             if (user.roleCode === 'CASHIER' && (item.href === '/admin/audit' || item.href === '/admin/reports' || item.href === '/admin/devices' || FINANCE_HREFS.has(item.href) || item.href === '/admin/finance/purchase-orders' || item.href === '/admin/finance/transfers')) return false;
             if (user.roleCode === 'BARISTA' && (FINANCE_HREFS.has(item.href) || item.href.startsWith('/admin/finance') || item.href === '/admin/devices')) return false;
             if (user.roleCode === 'WAREHOUSE' && FINANCE_HREFS.has(item.href)) return false;
+            if (SALARY_HREFS.has(item.href) && !['OWNER', 'ACCOUNTANT_HR'].includes(user.roleCode)) return false;
+            if (HRM_HREFS.has(item.href) && ['CASHIER', 'BARISTA', 'WAREHOUSE'].includes(user.roleCode)) return false;
             return true;
           }).map((item) => {
             const active = pathname === item.href;

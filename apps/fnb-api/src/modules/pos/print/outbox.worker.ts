@@ -3,6 +3,7 @@ import { createHash } from 'crypto';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { PrintService } from './print.service';
 import { isLocalOrTest } from '../../../common/secrets';
+import { HrmService } from '../../hrm/hrm.service';
 
 @Injectable()
 export class OutboxWorker implements OnModuleInit, OnModuleDestroy {
@@ -11,6 +12,7 @@ export class OutboxWorker implements OnModuleInit, OnModuleDestroy {
   constructor(
     private readonly prisma: PrismaService,
     private readonly print: PrintService,
+    private readonly hrm: HrmService,
   ) {}
 
   async onModuleInit() {
@@ -31,10 +33,13 @@ export class OutboxWorker implements OnModuleInit, OnModuleDestroy {
       take: 20,
     });
     for (const event of events) {
-      const payload = event.payloadJson as { orderId?: string; print?: boolean };
+      const payload = event.payloadJson as { orderId?: string; print?: boolean; payrollRunId?: string };
       try {
         if (event.eventType === 'OrderPaid' && payload.orderId && payload.print !== false) {
           await this.print.enqueueForPaidOrder(payload.orderId, event.tenantId);
+        }
+        if (event.eventType === 'PayrollLocked' && payload.payrollRunId) {
+          await this.hrm.applyPayrollLocked(event.tenantId, payload.payrollRunId);
         }
         await this.prisma.outboxEvent.update({
           where: { id: event.id },

@@ -88,3 +88,6 @@ export const FINANCE_WRITE_ROLES: RoleCode[] = [
   'ACCOUNTANT_HR',
 ];
 export const CHAIN_PNL_ROLES: RoleCode[] = ['OWNER', 'CHAIN_MANAGER', 'ACCOUNTANT_HR'];
+export const SALARY_VIEW_ROLES: RoleCode[] = ['OWNER', 'ACCOUNTANT_HR'];
+export const HRM_MANAGE_ROLES: RoleCode[] = ['OWNER', 'CHAIN_MANAGER', 'BRANCH_MANAGER', 'ACCOUNTANT_HR'];
+export const HRM_APPROVE_ROLES: RoleCode[] = ['OWNER', 'CHAIN_MANAGER', 'BRANCH_MANAGER'];

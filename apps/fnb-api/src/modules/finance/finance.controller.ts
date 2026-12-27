@@ -115,10 +115,40 @@ export class FinanceController {
     return this.finance.listPayables(user);
   }
 
+  @Get('payables/unposted')
+  unposted(@CurrentUser() user: AuthUser) {
+    return this.finance.listUnpostedPayablePayments(user);
+  }
+
   @Post('payables/:id/pay')
   @Roles(...FINANCE_WRITE_ROLES)
-  payPayable(@CurrentUser() user: AuthUser, @Param('id') id: string, @Body() dto: { amount: number; cashAccountType?: 'CASH' | 'BANK' | 'QR' }) {
+  payPayable(
+    @CurrentUser() user: AuthUser,
+    @Param('id') id: string,
+    @Body() dto: { amount: number; cashAccountType?: 'CASH' | 'BANK' | 'QR'; idempotencyKey?: string; occurredAt?: string },
+  ) {
     return this.finance.payPayable(user, id, dto);
+  }
+
+  @Post('payables/:id/payments/:paymentId/reverse')
+  @Roles(...FINANCE_WRITE_ROLES)
+  reversePay(
+    @CurrentUser() user: AuthUser,
+    @Param('id') id: string,
+    @Param('paymentId') paymentId: string,
+    @Body() dto: { reason: string },
+  ) {
+    return this.finance.reversePayablePayment(user, id, paymentId, dto.reason);
+  }
+
+  @Get('cash-flow')
+  cashFlow(
+    @CurrentUser() user: AuthUser,
+    @Query('branchId') branchId: string | undefined,
+    @Query('from') from: string,
+    @Query('to') to: string,
+  ) {
+    return this.finance.cashFlow(user, branchId, from, to);
   }
 
   @Get('pnl')

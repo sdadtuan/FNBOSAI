@@ -429,22 +429,140 @@ export class FinanceService {
     }));
   }
 
-  async payPayable(user: AuthUser, id: string, dto: { amount: number; cashAccountType?: CashAccountType }) {
+  async payPayable(
+    user: AuthUser,
+    id: string,
+    dto: { amount: number; cashAccountType?: CashAccountType; idempotencyKey?: string; occurredAt?: string },
+  ) {
     const row = await this.prisma.supplierPayable.findFirst({ where: { id, tenantId: user.tenantId } });
     if (!row) throw new NotFoundException('Không tìm thấy công nợ');
-    await this.assertPeriodOpen(user.tenantId, new Date());
+    if (dto.idempotencyKey) {
+      const replay = await this.prisma.payablePayment.findFirst({
+        where: { tenantId: user.tenantId, idempotencyKey: dto.idempotencyKey },
+      });
+      if (replay) return this.listPayables(user);
+    }
+    const occurredAt = dto.occurredAt ? new Date(dto.occurredAt) : new Date();
+    await this.assertPeriodOpen(user.tenantId, occurredAt);
     const remaining = toNumber(row.amount) - toNumber(row.paidAmount);
     if (dto.amount <= 0 || dto.amount > remaining) throw new BadRequestException('Số tiền thanh toán không hợp lệ');
+    const doc = await this.prisma.stockDoc.findFirst({ where: { id: row.stockDocId, tenantId: user.tenantId } });
+    if (!doc) throw new BadRequestException('Không tìm thấy phiếu nhập của công nợ');
+    assertBranchAccess(user, doc.branchId);
+    const accountType = dto.cashAccountType ?? 'BANK';
+    const account = await this.cashAccount(user.tenantId, doc.branchId, accountType);
+    await this.ensureDefaults(user.tenantId);
+    const category =
+      (await this.prisma.financeCategory.findFirst({ where: { tenantId: user.tenantId, name: 'Giá vốn' } })) ??
+      (await this.prisma.financeCategory.findFirst({ where: { tenantId: user.tenantId, type: 'EXPENSE' } }));
+    if (!category) throw new BadRequestException('Chưa có khoản mục chi');
     await this.prisma.$transaction(async (tx) => {
+      const entry = await tx.cashbookEntry.create({
+        data: {
+          tenantId: user.tenantId,
+          branchId: doc.branchId,
+          cashAccountId: account.id,
+          categoryId: category.id,
+          direction: 'OUT',
+          amount: dto.amount,
+          occurredAt,
+          status: 'APPROVED',
+          source: 'PAYABLE',
+          period: this.periodOf(occurredAt),
+          note: row.id,
+          createdById: user.sub,
+          approvedById: user.sub,
+        },
+      });
+      await tx.cashAccount.update({
+        where: { id: account.id },
+        data: { balance: { decrement: dto.amount } },
+      });
       await tx.payablePayment.create({
-        data: { tenantId: user.tenantId, payableId: id, amount: dto.amount, createdById: user.sub },
+        data: {
+          tenantId: user.tenantId,
+          payableId: id,
+          amount: dto.amount,
+          createdById: user.sub,
+          cashAccountType: accountType,
+          cashbookEntryId: entry.id,
+          idempotencyKey: dto.idempotencyKey,
+          paidAt: occurredAt,
+        },
       });
       await tx.supplierPayable.update({
         where: { id },
         data: { paidAmount: { increment: dto.amount } },
       });
     });
+    await this.audit.append({
+      tenantId: user.tenantId,
+      branchId: doc.branchId,
+      actorId: user.sub,
+      action: 'PAYABLE_PAY',
+      entityType: 'SupplierPayable',
+      entityId: id,
+      afterJson: { amount: dto.amount, cashAccountType: accountType },
+    });
     return this.listPayables(user);
+  }
+
+  async reversePayablePayment(user: AuthUser, payableId: string, paymentId: string, reason: string) {
+    const payment = await this.prisma.payablePayment.findFirst({
+      where: { id: paymentId, payableId, tenantId: user.tenantId },
+    });
+    if (!payment) throw new NotFoundException('Không tìm thấy lần thanh toán');
+    if (payment.reversedAt) throw new BadRequestException('Lần thanh toán đã đảo');
+    await this.assertPeriodOpen(user.tenantId, new Date());
+    await this.prisma.$transaction(async (tx) => {
+      if (payment.cashbookEntryId) {
+        const entry = await tx.cashbookEntry.findFirst({ where: { id: payment.cashbookEntryId, tenantId: user.tenantId } });
+        if (entry && entry.status === 'APPROVED') {
+          await tx.cashbookEntry.update({ where: { id: entry.id }, data: { status: 'REVERSED' } });
+          await tx.cashAccount.update({
+            where: { id: entry.cashAccountId },
+            data: { balance: { increment: toNumber(entry.amount) } },
+          });
+        }
+      }
+      await tx.payablePayment.update({ where: { id: payment.id }, data: { reversedAt: new Date() } });
+      await tx.supplierPayable.update({
+        where: { id: payableId },
+        data: { paidAmount: { decrement: payment.amount } },
+      });
+    });
+    await this.audit.append({
+      tenantId: user.tenantId,
+      actorId: user.sub,
+      action: 'PAYABLE_REVERSE',
+      entityType: 'SupplierPayable',
+      entityId: payableId,
+      afterJson: { paymentId, reason },
+    });
+    return this.listPayables(user);
+  }
+
+  async listUnpostedPayablePayments(user: AuthUser) {
+    return this.prisma.payablePayment.findMany({
+      where: { tenantId: user.tenantId, cashbookEntryId: null, reversedAt: null },
+      include: { payable: true },
+    });
+  }
+
+  async cashFlow(user: AuthUser, branchId: string | undefined, from: string, to: string) {
+    if (branchId) assertBranchAccess(user, branchId);
+    const ids = scopedBranchIds(user);
+    const entries = await this.prisma.cashbookEntry.findMany({
+      where: {
+        tenantId: user.tenantId,
+        status: 'APPROVED',
+        occurredAt: { gte: new Date(`${from}T00:00:00.000Z`), lte: new Date(`${to}T23:59:59.999Z`) },
+        ...(branchId ? { branchId } : ids ? { branchId: { in: ids } } : {}),
+      },
+    });
+    const inflows = entries.filter((e) => e.direction === 'IN').reduce((s, e) => s + toNumber(e.amount), 0);
+    const outflows = entries.filter((e) => e.direction === 'OUT').reduce((s, e) => s + toNumber(e.amount), 0);
+    return { inflows, outflows, net: inflows - outflows, entries };
   }
 
   async lockPeriod(user: AuthUser, period: string) {
@@ -535,6 +653,35 @@ export class FinanceService {
     };
   }
 
+  private async provisionalLabor(tenantId: string, branchIds: string[], from: string, to: string) {
+    const logs = await this.prisma.attendanceLog.findMany({
+      where: {
+        tenantId,
+        branchId: { in: branchIds },
+        punchedAt: { gte: new Date(`${from}T00:00:00.000Z`), lte: new Date(`${to}T23:59:59.999Z`) },
+      },
+    });
+    const byEmp = new Map<string, typeof logs>();
+    for (const log of logs) {
+      const list = byEmp.get(log.employeeId) ?? [];
+      list.push(log);
+      byEmp.set(log.employeeId, list);
+    }
+    let total = 0;
+    for (const [employeeId, empLogs] of byEmp) {
+      const profile = await this.prisma.employeeProfile.findUnique({ where: { employeeId } });
+      if (!profile) continue;
+      const ins = empLogs.filter((l) => l.direction === 'IN').length;
+      const outs = empLogs.filter((l) => l.direction === 'OUT').length;
+      const shifts = Math.min(ins, outs);
+      if (profile.payType === 'SHIFT') total += shifts * toNumber(profile.shiftRate);
+      else if (profile.payType === 'MONTHLY') total += toNumber(profile.monthlyRate);
+      else total += shifts * 4 * toNumber(profile.hourlyRate);
+      total += toNumber(profile.allowance);
+    }
+    return total;
+  }
+
   private async computePnl(tenantId: string, branchIds: string[], from: string, to: string) {
     const fromDt = new Date(`${from}T00:00:00.000Z`);
     const toDt = new Date(`${to}T23:59:59.999Z`);
@@ -559,7 +706,22 @@ export class FinanceService {
     const deductions = orders.reduce((s, o) => s + toNumber(o.discountTotal), 0) + refunds.reduce((s, r) => s + toNumber(r.amount), 0);
     const net = gross - deductions;
     const cogs = orders.reduce((s, o) => s + o.lines.reduce((ls, l) => ls + toNumber(l.costTotal), 0), 0);
-    const labor = 0;
+    const lockedLabor = await this.prisma.payrollRun.findMany({
+      where: {
+        tenantId,
+        branchId: { in: branchIds },
+        status: 'LOCKED',
+        period: from.slice(0, 7),
+      },
+    });
+    let labor = 0;
+    let laborProvisional = true;
+    if (lockedLabor.length) {
+      labor = lockedLabor.reduce((s, r) => s + toNumber(r.laborCost), 0);
+      laborProvisional = false;
+    } else {
+      labor = await this.provisionalLabor(tenantId, branchIds, from, to);
+    }
     const entries = await this.prisma.cashbookEntry.findMany({
       where: {
         tenantId,
@@ -587,8 +749,8 @@ export class FinanceService {
     const fixed = entries.filter((e) => e.source === 'FIXED_COST').reduce((s, e) => s + toNumber(e.amount), 0);
     const margin = net ? grossProfit / net : 0;
     return {
-      laborProvisional: true,
-      laborLabel: 'tạm tính',
+      laborProvisional,
+      laborLabel: laborProvisional ? 'tạm tính' : 'đã chốt',
       foodCostPct: net ? (cogs / net) * 100 : 0,
       primeCostPct: net ? ((cogs + labor) / net) * 100 : 0,
       breakEvenRevenue: margin > 0 ? (fixed + labor) / margin : 0,

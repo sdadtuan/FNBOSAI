@@ -115,6 +115,17 @@ model Tenant {
   stockTransfers       StockTransfer[]
   stockLots            StockLot[]
   pnlSnapshots         PnlSnapshot[]
+  employeeProfiles     EmployeeProfile[]
+  shiftTemplates       ShiftTemplate[]
+  rosterAssignments    RosterAssignment[]
+  attendanceLogs       AttendanceLog[]
+  attendanceAdjustments AttendanceAdjustment[]
+  timesheets           Timesheet[]
+  payRules             PayRule[]
+  payrollRuns          PayrollRun[]
+  payrollLines         PayrollLine[]
+  salaryAdvances       SalaryAdvance[]
+  payrollAdjustments   PayrollAdjustment[]
 
   @@map("tenants")
 }
@@ -152,6 +163,12 @@ model Branch {
   purchaseOrders   PurchaseOrder[]
   transfersFrom    StockTransfer[] @relation("TransferFrom")
   transfersTo      StockTransfer[] @relation("TransferTo")
+  shiftTemplates   ShiftTemplate[]
+  rosterAssignments RosterAssignment[]
+  attendanceLogs   AttendanceLog[]
+  timesheets       Timesheet[]
+  payrollRuns      PayrollRun[]
+  salaryAdvances   SalaryAdvance[]
 
   @@unique([tenantId, code])
   @@index([tenantId])
@@ -182,6 +199,12 @@ model Employee {
   openedShifts     Shift[]          @relation("ShiftOpenedBy")
   closedShifts     Shift[]          @relation("ShiftClosedBy")
   createdOrders    Order[]          @relation("OrderCreatedBy")
+  profile          EmployeeProfile?
+  rosterAssignments RosterAssignment[]
+  attendanceLogs   AttendanceLog[]
+  timesheetLines   TimesheetLine[]
+  payrollLines     PayrollLine[]
+  salaryAdvances   SalaryAdvance[]
 
   @@unique([tenantId, email])
   @@index([tenantId])
@@ -1368,15 +1391,20 @@ model SupplierPayable {
 }
 
 model PayablePayment {
-  id         String   @id @default(uuid())
-  tenantId   String   @map("tenant_id")
-  payableId  String   @map("payable_id")
-  amount     Decimal  @db.Decimal(18, 2)
-  paidAt     DateTime @default(now()) @map("paid_at")
-  createdById String  @map("created_by_id")
+  id               String    @id @default(uuid())
+  tenantId         String    @map("tenant_id")
+  payableId        String    @map("payable_id")
+  amount           Decimal   @db.Decimal(18, 2)
+  paidAt           DateTime  @default(now()) @map("paid_at")
+  createdById      String    @map("created_by_id")
+  cashAccountType  String?   @map("cash_account_type")
+  cashbookEntryId  String?   @map("cashbook_entry_id")
+  idempotencyKey   String?   @map("idempotency_key")
+  reversedAt       DateTime? @map("reversed_at")
 
   payable SupplierPayable @relation(fields: [payableId], references: [id])
 
+  @@unique([tenantId, idempotencyKey])
   @@index([tenantId])
   @@map("payable_payments")
 }
@@ -1472,4 +1500,266 @@ model PnlSnapshot {
 
   @@index([tenantId, period])
   @@map("pnl_snapshots")
+}
+
+enum ContractType {
+  FULL_TIME
+  PART_TIME
+}
+
+enum PayType {
+  HOURLY
+  SHIFT
+  MONTHLY
+}
+
+enum AttendanceDirection {
+  IN
+  OUT
+}
+
+enum AttendanceMethod {
+  PIN
+  QR
+}
+
+enum TimesheetStatus {
+  DRAFT
+  APPROVED
+}
+
+enum PayrollStatus {
+  DRAFT
+  SUBMITTED
+  LOCKED
+}
+
+model EmployeeProfile {
+  id           String       @id @default(uuid())
+  tenantId     String       @map("tenant_id")
+  employeeId   String       @unique @map("employee_id")
+  contractType ContractType @map("contract_type")
+  payType      PayType      @map("pay_type")
+  hourlyRate   Decimal      @default(0) @map("hourly_rate") @db.Decimal(18, 2)
+  shiftRate    Decimal      @default(0) @map("shift_rate") @db.Decimal(18, 2)
+  monthlyRate  Decimal      @default(0) @map("monthly_rate") @db.Decimal(18, 2)
+  allowance    Decimal      @default(0) @db.Decimal(18, 2)
+  bankAccount  String?      @map("bank_account")
+  hiredAt      DateTime?    @map("hired_at")
+  qrToken      String       @unique @map("qr_token")
+  createdAt    DateTime     @default(now()) @map("created_at")
+  updatedAt    DateTime     @updatedAt @map("updated_at")
+
+  tenant   Tenant   @relation(fields: [tenantId], references: [id])
+  employee Employee @relation(fields: [employeeId], references: [id])
+
+  @@index([tenantId])
+  @@map("employee_profiles")
+}
+
+model ShiftTemplate {
+  id           String   @id @default(uuid())
+  tenantId     String   @map("tenant_id")
+  branchId     String   @map("branch_id")
+  name         String
+  startTime    String   @map("start_time")
+  endTime      String   @map("end_time")
+  breakMinutes Int      @default(0) @map("break_minutes")
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  tenant      Tenant             @relation(fields: [tenantId], references: [id])
+  branch      Branch             @relation(fields: [branchId], references: [id])
+  assignments RosterAssignment[]
+
+  @@index([tenantId])
+  @@map("shift_templates")
+}
+
+model RosterAssignment {
+  id              String   @id @default(uuid())
+  tenantId        String   @map("tenant_id")
+  branchId        String   @map("branch_id")
+  employeeId      String   @map("employee_id")
+  shiftTemplateId String   @map("shift_template_id")
+  workDate        DateTime @map("work_date") @db.Date
+  createdAt       DateTime @default(now()) @map("created_at")
+
+  tenant        Tenant        @relation(fields: [tenantId], references: [id])
+  branch        Branch        @relation(fields: [branchId], references: [id])
+  employee      Employee      @relation(fields: [employeeId], references: [id])
+  shiftTemplate ShiftTemplate @relation(fields: [shiftTemplateId], references: [id])
+
+  @@unique([tenantId, employeeId, workDate, shiftTemplateId])
+  @@index([tenantId, branchId, workDate])
+  @@map("roster_assignments")
+}
+
+model AttendanceLog {
+  id          String               @id @default(uuid())
+  tenantId    String               @map("tenant_id")
+  branchId    String               @map("branch_id")
+  employeeId  String               @map("employee_id")
+  deviceId    String               @map("device_id")
+  direction   AttendanceDirection
+  method      AttendanceMethod
+  punchedAt   DateTime             @map("punched_at")
+  lateMinutes Int                  @default(0) @map("late_minutes")
+  earlyMinutes Int                 @default(0) @map("early_minutes")
+  createdAt   DateTime             @default(now()) @map("created_at")
+
+  tenant   Tenant   @relation(fields: [tenantId], references: [id])
+  branch   Branch   @relation(fields: [branchId], references: [id])
+  employee Employee @relation(fields: [employeeId], references: [id])
+
+  @@index([tenantId, employeeId, punchedAt])
+  @@map("attendance_logs")
+}
+
+model AttendanceAdjustment {
+  id         String   @id @default(uuid())
+  tenantId   String   @map("tenant_id")
+  employeeId String   @map("employee_id")
+  workDate   DateTime @map("work_date") @db.Date
+  reason     String
+  status     String   @default("PENDING")
+  requestedBy String  @map("requested_by")
+  approvedBy String?  @map("approved_by")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+
+  @@index([tenantId])
+  @@map("attendance_adjustments")
+}
+
+model Timesheet {
+  id         String          @id @default(uuid())
+  tenantId   String          @map("tenant_id")
+  branchId   String          @map("branch_id")
+  period     String
+  status     TimesheetStatus @default(DRAFT)
+  approvedBy String?         @map("approved_by")
+  createdAt  DateTime        @default(now()) @map("created_at")
+  updatedAt  DateTime        @updatedAt @map("updated_at")
+
+  tenant Tenant          @relation(fields: [tenantId], references: [id])
+  branch Branch          @relation(fields: [branchId], references: [id])
+  lines  TimesheetLine[]
+
+  @@unique([tenantId, branchId, period])
+  @@index([tenantId])
+  @@map("timesheets")
+}
+
+model TimesheetLine {
+  id           String  @id @default(uuid())
+  tenantId     String  @map("tenant_id")
+  timesheetId  String  @map("timesheet_id")
+  employeeId   String  @map("employee_id")
+  workHours    Decimal @map("work_hours") @db.Decimal(18, 2)
+  shiftCount   Int     @default(0) @map("shift_count")
+  overtimeHours Decimal @default(0) @map("overtime_hours") @db.Decimal(18, 2)
+  lateMinutes  Int     @default(0) @map("late_minutes")
+  earlyMinutes Int     @default(0) @map("early_minutes")
+
+  timesheet Timesheet @relation(fields: [timesheetId], references: [id], onDelete: Cascade)
+  employee  Employee  @relation(fields: [employeeId], references: [id])
+
+  @@index([tenantId])
+  @@map("timesheet_lines")
+}
+
+model PayRule {
+  id                   String   @id @default(uuid())
+  tenantId             String   @unique @map("tenant_id")
+  overtimeMultiplier   Decimal  @default(1.5) @map("overtime_multiplier") @db.Decimal(8, 2)
+  latePenaltyPerMin    Decimal  @default(0) @map("late_penalty_per_min") @db.Decimal(18, 2)
+  lateGraceMinutes     Int      @default(5) @map("late_grace_minutes")
+  laborCostTargetPct   Decimal  @default(20) @map("labor_cost_target_pct") @db.Decimal(8, 2)
+  createdAt            DateTime @default(now()) @map("created_at")
+  updatedAt            DateTime @updatedAt @map("updated_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+
+  @@map("pay_rules")
+}
+
+model PayrollRun {
+  id         String        @id @default(uuid())
+  tenantId   String        @map("tenant_id")
+  branchId   String        @map("branch_id")
+  period     String
+  status     PayrollStatus @default(DRAFT)
+  laborCost  Decimal       @default(0) @map("labor_cost") @db.Decimal(18, 2)
+  lockedAt   DateTime?     @map("locked_at")
+  lockedBy   String?       @map("locked_by")
+  createdAt  DateTime      @default(now()) @map("created_at")
+  updatedAt  DateTime      @updatedAt @map("updated_at")
+
+  tenant Tenant        @relation(fields: [tenantId], references: [id])
+  branch Branch        @relation(fields: [branchId], references: [id])
+  lines  PayrollLine[]
+
+  @@unique([tenantId, branchId, period])
+  @@index([tenantId])
+  @@map("payroll_runs")
+}
+
+model PayrollLine {
+  id           String  @id @default(uuid())
+  tenantId     String  @map("tenant_id")
+  payrollRunId String  @map("payroll_run_id")
+  employeeId   String  @map("employee_id")
+  basePay      Decimal @map("base_pay") @db.Decimal(18, 2)
+  overtimePay  Decimal @default(0) @map("overtime_pay") @db.Decimal(18, 2)
+  allowance    Decimal @default(0) @db.Decimal(18, 2)
+  bonus        Decimal @default(0) @db.Decimal(18, 2)
+  penalty      Decimal @default(0) @db.Decimal(18, 2)
+  advance      Decimal @default(0) @db.Decimal(18, 2)
+  laborCost    Decimal @map("labor_cost") @db.Decimal(18, 2)
+  netPay       Decimal @map("net_pay") @db.Decimal(18, 2)
+
+  tenant     Tenant     @relation(fields: [tenantId], references: [id])
+  payrollRun PayrollRun @relation(fields: [payrollRunId], references: [id], onDelete: Cascade)
+  employee   Employee   @relation(fields: [employeeId], references: [id])
+
+  @@index([tenantId])
+  @@map("payroll_lines")
+}
+
+model SalaryAdvance {
+  id              String   @id @default(uuid())
+  tenantId        String   @map("tenant_id")
+  branchId        String   @map("branch_id")
+  employeeId      String   @map("employee_id")
+  period          String
+  amount          Decimal  @db.Decimal(18, 2)
+  cashbookEntryId String?  @map("cashbook_entry_id")
+  createdById     String   @map("created_by_id")
+  createdAt       DateTime @default(now()) @map("created_at")
+
+  tenant   Tenant   @relation(fields: [tenantId], references: [id])
+  branch   Branch   @relation(fields: [branchId], references: [id])
+  employee Employee @relation(fields: [employeeId], references: [id])
+
+  @@index([tenantId, employeeId, period])
+  @@map("salary_advances")
+}
+
+model PayrollAdjustment {
+  id           String   @id @default(uuid())
+  tenantId     String   @map("tenant_id")
+  payrollRunId String   @map("payroll_run_id")
+  employeeId   String   @map("employee_id")
+  period       String
+  amount       Decimal  @db.Decimal(18, 2)
+  reason       String
+  createdById  String   @map("created_by_id")
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+
+  @@index([tenantId])
+  @@map("payroll_adjustments")
 }

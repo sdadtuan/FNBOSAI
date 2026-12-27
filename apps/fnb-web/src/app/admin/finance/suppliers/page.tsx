@@ -60,7 +60,7 @@ export default function SuppliersPage() {
               {Number(p.remaining) > 0 && (
                 <div className="flex gap-2 mt-2">
                   <input className="input" type="number" value={payAmount[p.id] ?? ''} onChange={(e) => setPayAmount({ ...payAmount, [p.id]: Number(e.target.value) })} />
-                  <button className="btn" onClick={() => api(`/finance/payables/${p.id}/pay`, { method: 'POST', body: JSON.stringify({ amount: payAmount[p.id], cashAccountType: 'BANK' }) }).then(load)}>Trả</button>
+                  <button className="btn" onClick={() => api(`/finance/payables/${p.id}/pay`, { method: 'POST', body: JSON.stringify({ amount: payAmount[p.id], cashAccountType: 'BANK', idempotencyKey: crypto.randomUUID() }) }).then(load)}>Trả</button>
                 </div>
               )}
             </div>

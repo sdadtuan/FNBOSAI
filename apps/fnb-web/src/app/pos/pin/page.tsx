@@ -208,6 +208,7 @@ export default function PinPage() {
           ))}
         </div>
         <p className="text-center mt-4 text-sm font-semibold">PIN mẫu thu ngân CAFE_ALPHA: 111111</p>
+        <a href="/pos/attendance" className="block text-center mt-3 font-bold underline">Chấm công vào/ra ca</a>
         <a href="/login" className="block text-center mt-3 font-bold underline">Về đăng nhập quản trị</a>
       </div>
     </main>
