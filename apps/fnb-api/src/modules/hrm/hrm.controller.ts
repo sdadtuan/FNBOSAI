@@ -6,20 +6,33 @@ import { Roles } from '../../common/decorators/roles.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { AuthUser, HRM_APPROVE_ROLES, HRM_MANAGE_ROLES, SALARY_VIEW_ROLES } from '../../common/types';
 import { HrmService } from './hrm.service';
+import {
+  AdjustmentRequestDto,
+  AdvanceDto,
+  ClockDto,
+  PayRuleDto,
+  PayrollAdjustDto,
+  PayrollComputeDto,
+  PayrollPatchDto,
+  ProfileDto,
+  ShiftTemplateDto,
+  TimesheetGenerateDto,
+  TimesheetPatchDto,
+} from './dto';
 
 @Controller('hrm')
 export class HrmController {
   constructor(private readonly hrm: HrmService) {}
 
   @Post('attendance/clock')
-  clock(@Body() dto: Parameters<HrmService['clock']>[0]) {
+  clock(@Body() dto: ClockDto) {
     return this.hrm.clock(dto);
   }
 
   @Post('profiles')
   @UseGuards(JwtAuthGuard, TenantGuard, RolesGuard)
   @Roles(...SALARY_VIEW_ROLES)
-  saveProfile(@CurrentUser() user: AuthUser, @Body() dto: Parameters<HrmService['upsertProfile']>[1]) {
+  saveProfile(@CurrentUser() user: AuthUser, @Body() dto: ProfileDto) {
     return this.hrm.upsertProfile(user, dto);
   }
 
@@ -28,6 +41,13 @@ export class HrmController {
   @Roles(...HRM_MANAGE_ROLES)
   listProfiles(@CurrentUser() user: AuthUser) {
     return this.hrm.listProfiles(user);
+  }
+
+  @Post('profiles/:employeeId/qr')
+  @UseGuards(JwtAuthGuard, TenantGuard, RolesGuard)
+  @Roles(...SALARY_VIEW_ROLES)
+  issueQr(@CurrentUser() user: AuthUser, @Param('employeeId') employeeId: string) {
+    return this.hrm.issueQr(user, employeeId);
   }
 
   @Get('profiles/:employeeId')
@@ -40,7 +60,7 @@ export class HrmController {
   @Post('shift-templates')
   @UseGuards(JwtAuthGuard, TenantGuard, RolesGuard)
   @Roles(...HRM_MANAGE_ROLES)
-  createTemplate(@CurrentUser() user: AuthUser, @Body() dto: Parameters<HrmService['createShiftTemplate']>[1]) {
+  createTemplate(@CurrentUser() user: AuthUser, @Body() dto: ShiftTemplateDto) {
     return this.hrm.createShiftTemplate(user, dto);
   }
 
@@ -87,7 +107,7 @@ export class HrmController {
   @Post('pay-rules')
   @UseGuards(JwtAuthGuard, TenantGuard, RolesGuard)
   @Roles(...SALARY_VIEW_ROLES)
-  saveRule(@CurrentUser() user: AuthUser, @Body() dto: Parameters<HrmService['savePayRule']>[1]) {
+  saveRule(@CurrentUser() user: AuthUser, @Body() dto: PayRuleDto) {
     return this.hrm.savePayRule(user, dto);
   }
 
@@ -119,7 +139,7 @@ export class HrmController {
 
   @Post('attendance/adjustments')
   @UseGuards(JwtAuthGuard, TenantGuard, RolesGuard)
-  requestAdj(@CurrentUser() user: AuthUser, @Body() dto: { employeeId: string; workDate: string; reason: string }) {
+  requestAdj(@CurrentUser() user: AuthUser, @Body() dto: AdjustmentRequestDto) {
     return this.hrm.requestAdjustment(user, dto);
   }
 
@@ -133,7 +153,7 @@ export class HrmController {
   @Post('timesheets/generate')
   @UseGuards(JwtAuthGuard, TenantGuard, RolesGuard)
   @Roles(...HRM_MANAGE_ROLES)
-  generate(@CurrentUser() user: AuthUser, @Body() dto: { branchId: string; period: string }) {
+  generate(@CurrentUser() user: AuthUser, @Body() dto: TimesheetGenerateDto) {
     return this.hrm.generateTimesheet(user, dto);
   }
 
@@ -154,21 +174,21 @@ export class HrmController {
   @Patch('timesheets/:id')
   @UseGuards(JwtAuthGuard, TenantGuard, RolesGuard)
   @Roles(...HRM_MANAGE_ROLES)
-  patchSheet(@CurrentUser() user: AuthUser, @Param('id') id: string) {
-    return this.hrm.updateTimesheet(user, id);
+  patchSheet(@CurrentUser() user: AuthUser, @Param('id') id: string, @Body() dto: TimesheetPatchDto) {
+    return this.hrm.updateTimesheet(user, id, dto);
   }
 
   @Post('advances')
   @UseGuards(JwtAuthGuard, TenantGuard, RolesGuard)
   @Roles(...SALARY_VIEW_ROLES)
-  advance(@CurrentUser() user: AuthUser, @Body() dto: Parameters<HrmService['createAdvance']>[1]) {
+  advance(@CurrentUser() user: AuthUser, @Body() dto: AdvanceDto) {
     return this.hrm.createAdvance(user, dto);
   }
 
   @Post('payroll/compute')
   @UseGuards(JwtAuthGuard, TenantGuard, RolesGuard)
   @Roles(...SALARY_VIEW_ROLES)
-  compute(@CurrentUser() user: AuthUser, @Body() dto: Parameters<HrmService['computePayroll']>[1]) {
+  compute(@CurrentUser() user: AuthUser, @Body() dto: PayrollComputeDto) {
     return this.hrm.computePayroll(user, dto);
   }
 
@@ -199,6 +219,13 @@ export class HrmController {
     return this.hrm.submitPayroll(user, id);
   }
 
+  @Post('payroll/:id/draft')
+  @UseGuards(JwtAuthGuard, TenantGuard, RolesGuard)
+  @Roles(...SALARY_VIEW_ROLES)
+  draft(@CurrentUser() user: AuthUser, @Param('id') id: string) {
+    return this.hrm.returnPayrollDraft(user, id);
+  }
+
   @Post('payroll/:id/lock')
   @UseGuards(JwtAuthGuard, TenantGuard, RolesGuard)
   @Roles('OWNER')
@@ -220,14 +247,14 @@ export class HrmController {
   @Patch('payroll/:id')
   @UseGuards(JwtAuthGuard, TenantGuard, RolesGuard)
   @Roles(...SALARY_VIEW_ROLES)
-  patchPayroll(@CurrentUser() user: AuthUser, @Param('id') id: string) {
-    return this.hrm.updatePayroll(user, id);
+  patchPayroll(@CurrentUser() user: AuthUser, @Param('id') id: string, @Body() dto: PayrollPatchDto) {
+    return this.hrm.updatePayroll(user, id, dto);
   }
 
   @Post('payroll/adjustments')
   @UseGuards(JwtAuthGuard, TenantGuard, RolesGuard)
   @Roles(...SALARY_VIEW_ROLES)
-  adjust(@CurrentUser() user: AuthUser, @Body() dto: Parameters<HrmService['adjustPayroll']>[1]) {
+  adjust(@CurrentUser() user: AuthUser, @Body() dto: PayrollAdjustDto) {
     return this.hrm.adjustPayroll(user, dto);
   }
 

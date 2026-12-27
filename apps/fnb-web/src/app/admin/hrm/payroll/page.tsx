@@ -20,12 +20,15 @@ export default function PayrollPage() {
   const [rows, setRows] = useState<Run[]>([]);
   const [error, setError] = useState('');
   const [advance, setAdvance] = useState({ employeeId: '', amount: 0 });
+  const [bonuses, setBonuses] = useState<Record<string, number>>({});
+  const [employees, setEmployees] = useState<{ id: string; fullName: string }[]>([]);
   const isOwner = typeof window !== 'undefined' && getUser()?.roleCode === 'OWNER';
 
   async function load(bid = branchId, p = period) {
     try {
       const br = await api<Branch[]>('/branches');
       setBranches(br);
+      setEmployees(await api<Array<{ id: string; fullName: string }>>('/employees').catch(() => []));
       const next = bid || br[0]?.id || '';
       setBranchId(next);
       if (next) setRows(await api<Run[]>(`/hrm/payroll?branchId=${next}&period=${p}`));
@@ -39,7 +42,14 @@ export default function PayrollPage() {
   async function compute() {
     setError('');
     try {
-      await api('/hrm/payroll/compute', { method: 'POST', body: JSON.stringify({ branchId, period }) });
+      await api('/hrm/payroll/compute', {
+        method: 'POST',
+        body: JSON.stringify({
+          branchId,
+          period,
+          bonuses: Object.entries(bonuses).filter(([, amount]) => amount).map(([employeeId, amount]) => ({ employeeId, amount })),
+        }),
+      });
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Không tính được lương');
@@ -57,6 +67,15 @@ export default function PayrollPage() {
         <button className="btn" onClick={() => void load()}>Xem</button>
         <button className="btn btn-primary" onClick={() => void compute()}>Tính lương</button>
       </div>
+      <section className="card p-6 mb-5">
+        <h3 className="font-extrabold mb-3">Thưởng khi tính lương</h3>
+        {employees.map((e) => (
+          <label key={e.id} className="flex gap-2 items-center mb-2">
+            <span className="min-w-[160px]">{e.fullName}</span>
+            <input className="input max-w-[140px]" type="number" value={bonuses[e.id] ?? ''} onChange={(ev) => setBonuses({ ...bonuses, [e.id]: Number(ev.target.value) })} placeholder="Thưởng" />
+          </label>
+        ))}
+      </section>
       <section className="card p-6 mb-5 flex flex-wrap gap-2">
         <input className="input max-w-xs" placeholder="Mã nhân viên tạm ứng" value={advance.employeeId} onChange={(e) => setAdvance({ ...advance, employeeId: e.target.value })} />
         <input className="input max-w-[140px]" type="number" value={advance.amount} onChange={(e) => setAdvance({ ...advance, amount: Number(e.target.value) })} />

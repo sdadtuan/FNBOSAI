@@ -271,6 +271,46 @@ export class AuthService {
     };
   }
 
+  async verifyClockPin(input: {
+    tenantId: string;
+    branchId: string;
+    deviceId: string;
+    employee: { id: string; tenantId: string; pinHash: string | null; pinLockedUntil: Date | null };
+    pin?: string;
+    ip?: string;
+  }) {
+    await this.assertNotLocked(`ip:${input.ip || 'unknown'}:pin`);
+    await this.assertNotLocked(`branch:${input.branchId}:pin`);
+    await this.assertNotLocked(`device:${input.deviceId}:pin`);
+    if (input.employee.pinLockedUntil && input.employee.pinLockedUntil > new Date()) {
+      await this.audit.append({
+        tenantId: input.tenantId,
+        branchId: input.branchId,
+        actorId: input.employee.id,
+        action: 'PIN_LOGIN_LOCKED',
+        entityType: 'Employee',
+        entityId: input.employee.id,
+        ipAddress: input.ip,
+        afterJson: { pinLockedUntil: input.employee.pinLockedUntil.toISOString(), source: 'HRM_CLOCK' },
+      });
+      throw new ForbiddenException(
+        `PIN đã bị khoá đến ${input.employee.pinLockedUntil.toLocaleString('vi-VN')}. Vui lòng thử lại sau hoặc nhờ quản lý mở khoá.`,
+      );
+    }
+    const pinOk = input.employee.pinHash && input.pin ? await bcrypt.compare(input.pin, input.employee.pinHash) : false;
+    if (!pinOk) {
+      await this.bumpRate(`ip:${input.ip || 'unknown'}:pin`);
+      await this.bumpRate(`branch:${input.branchId}:pin`);
+      await this.bumpRate(`device:${input.deviceId}:pin`);
+      await this.registerPinFailure(input.employee, input.branchId, input.ip);
+      throw new UnauthorizedException('PIN không đúng');
+    }
+    await this.prisma.employee.update({
+      where: { id: input.employee.id },
+      data: { pinFailedAttempts: 0, pinLockedUntil: null },
+    });
+  }
+
   async assertRegisteredDevice(tenantId: string, branchId: string, deviceId: string, deviceToken: string) {
     const hash = createHash('sha256').update(deviceToken).digest('hex');
     const device = await this.prisma.device.findFirst({

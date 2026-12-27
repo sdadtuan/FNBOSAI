@@ -12,7 +12,38 @@ export default function SuppliersPage() {
   const [payables, setPayables] = useState<Payable[]>([]);
   const [form, setForm] = useState({ name: '', phone: '' });
   const [payAmount, setPayAmount] = useState<Record<string, number>>({});
+  const [payKeys, setPayKeys] = useState<Record<string, string>>({});
+  const [paying, setPaying] = useState<Record<string, boolean>>({});
   const [error, setError] = useState('');
+
+  function keyFor(id: string) {
+    if (payKeys[id]) return payKeys[id];
+    const next = crypto.randomUUID();
+    setPayKeys((prev) => ({ ...prev, [id]: next }));
+    return next;
+  }
+
+  async function pay(id: string) {
+    if (paying[id]) return;
+    setPaying((prev) => ({ ...prev, [id]: true }));
+    setError('');
+    try {
+      await api(`/finance/payables/${id}/pay`, {
+        method: 'POST',
+        body: JSON.stringify({ amount: payAmount[id], cashAccountType: 'BANK', idempotencyKey: keyFor(id) }),
+      });
+      setPayKeys((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Không thanh toán được');
+    } finally {
+      setPaying((prev) => ({ ...prev, [id]: false }));
+    }
+  }
 
   async function load() {
     try {
@@ -60,7 +91,7 @@ export default function SuppliersPage() {
               {Number(p.remaining) > 0 && (
                 <div className="flex gap-2 mt-2">
                   <input className="input" type="number" value={payAmount[p.id] ?? ''} onChange={(e) => setPayAmount({ ...payAmount, [p.id]: Number(e.target.value) })} />
-                  <button className="btn" onClick={() => api(`/finance/payables/${p.id}/pay`, { method: 'POST', body: JSON.stringify({ amount: payAmount[p.id], cashAccountType: 'BANK', idempotencyKey: crypto.randomUUID() }) }).then(load)}>Trả</button>
+                  <button className="btn" disabled={Boolean(paying[p.id])} onClick={() => void pay(p.id)}>Trả</button>
                 </div>
               )}
             </div>

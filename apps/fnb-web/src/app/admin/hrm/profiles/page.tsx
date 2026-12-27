@@ -33,6 +33,7 @@ export default function ProfilesPage() {
     bankAccount: '',
   });
   const canSalary = typeof window !== 'undefined' && ['OWNER', 'ACCOUNTANT_HR'].includes(getUser()?.roleCode || '');
+  const canIssueQr = canSalary;
 
   async function load() {
     try {
@@ -64,7 +65,7 @@ export default function ProfilesPage() {
       <div className="grid lg:grid-cols-[1.3fr_.9fr] gap-5">
         <section className="card p-6">
           <table>
-            <thead><tr><th>Nhân viên</th><th>Hợp đồng</th><th>Hình thức</th>{canSalary && <th>Đơn giá</th>}<th>QR</th></tr></thead>
+            <thead><tr><th>Nhân viên</th><th>Hợp đồng</th><th>Hình thức</th>{canSalary && <th>Đơn giá</th>}{canIssueQr && <th>QR</th>}</tr></thead>
             <tbody>
               {rows.map((r) => (
                 <tr key={r.employeeId}>
@@ -72,7 +73,11 @@ export default function ProfilesPage() {
                   <td>{r.contractType === 'FULL_TIME' ? 'Toàn thời gian' : 'Bán thời gian'}</td>
                   <td>{r.payType}</td>
                   {canSalary && <td>{vnd(Number(r.hourlyRate || r.shiftRate || r.monthlyRate || 0))}</td>}
-                  <td className="text-xs">{r.qrToken}</td>
+                  {canIssueQr && (
+                    <td className="text-xs">
+                      <button className="btn" onClick={() => api<{ qrToken: string }>(`/hrm/profiles/${r.employeeId}/qr`, { method: 'POST' }).then((res) => { setError(`QR mới: ${res.qrToken}`); void load(); }).catch((err) => setError(err instanceof Error ? err.message : 'Không cấp được QR'))}>Cấp lại QR</button>
+                    </td>
+                  )}
                 </tr>
               ))}
             </tbody>

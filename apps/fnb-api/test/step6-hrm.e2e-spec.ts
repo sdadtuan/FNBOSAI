@@ -29,6 +29,7 @@ describe('Step 6 HRM', () => {
     baristaId = (await prisma.employee.findFirstOrThrow({ where: { email: 'barista@cafe-alpha.local' } })).id;
     device = await registerPosDevice(app, branchId, 'POS HRM');
     await prisma.payrollAdjustment.deleteMany({ where: { tenantId: alpha.id, period: { in: ['2026-08', '2027-01'] } } });
+    await prisma.payrollPayment.deleteMany({ where: { tenantId: alpha.id, payrollRun: { period: '2026-08' } } });
     await prisma.payrollLine.deleteMany({ where: { tenantId: alpha.id, payrollRun: { period: '2026-08' } } });
     await prisma.payrollRun.deleteMany({ where: { tenantId: alpha.id, period: '2026-08' } });
     await prisma.timesheetLine.deleteMany({ where: { tenantId: alpha.id, timesheet: { period: '2026-08' } } });

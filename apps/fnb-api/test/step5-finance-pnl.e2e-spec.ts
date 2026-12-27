@@ -143,7 +143,7 @@ describe('Step 5 finance P&L', () => {
     await request(app.getHttpServer())
       .post(`/api/finance/payables/${row.id}/pay`)
       .set(auth(accountantToken))
-      .send({ amount: 500, cashAccountType: 'BANK' })
+      .send({ amount: 500, cashAccountType: 'BANK', idempotencyKey: `pnl-pay-${Date.now()}` })
       .expect(201);
     const after = await request(app.getHttpServer()).get('/api/finance/payables').set(auth(accountantToken)).expect(200);
     const updated = after.body.find((p: { id: string }) => p.id === row.id);

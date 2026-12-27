@@ -7,7 +7,7 @@ import { Roles } from '../../common/decorators/roles.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { AuthUser, CHAIN_PNL_ROLES, FINANCE_VIEW_ROLES, FINANCE_WRITE_ROLES } from '../../common/types';
 import { FinanceService } from './finance.service';
-import { CashbookCreateDto, DepositDto, PeriodDto, ReverseCashbookDto } from './dto';
+import { CashbookCreateDto, DepositDto, PayablePayDto, PeriodDto, ReverseCashbookDto } from './dto';
 
 @Controller('finance')
 @UseGuards(JwtAuthGuard, TenantGuard, RolesGuard)
@@ -126,7 +126,7 @@ export class FinanceController {
   payPayable(
     @CurrentUser() user: AuthUser,
     @Param('id') id: string,
-    @Body() dto: { amount: number; cashAccountType?: 'CASH' | 'BANK' | 'QR'; idempotencyKey?: string; occurredAt?: string },
+    @Body() dto: PayablePayDto,
   ) {
     return this.finance.payPayable(user, id, dto);
   }

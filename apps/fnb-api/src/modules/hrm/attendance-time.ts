@@ -26,6 +26,28 @@ export function timeLabelInTz(isoOrDate: string | Date, tz = HR_ATTENDANCE_TZ): 
   }).format(d);
 }
 
+export function addCalendarDays(ymd: string, days: number): string {
+  const [y, m, d] = ymd.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, (m ?? 1) - 1, (d ?? 1) + days));
+  return dt.toISOString().slice(0, 10);
+}
+
+export function zonedLocalToUtc(ymd: string, hhmm: string, tz = HR_ATTENDANCE_TZ): Date {
+  const guess = new Date(`${ymd}T${hhmm}:00.000Z`);
+  const asTz = new Date(guess.toLocaleString('en-US', { timeZone: tz }));
+  const asUtc = new Date(guess.toLocaleString('en-US', { timeZone: 'UTC' }));
+  return new Date(guess.getTime() - (asTz.getTime() - asUtc.getTime()));
+}
+
+export function monthBoundsInTz(period: string, tz = HR_ATTENDANCE_TZ): { from: Date; to: Date; nextDay: Date } {
+  const from = zonedLocalToUtc(`${period}-01`, '00:00', tz);
+  const [y, m] = period.split('-').map(Number);
+  const next = m === 12 ? `${y + 1}-01` : `${y}-${String(m + 1).padStart(2, '0')}`;
+  const to = zonedLocalToUtc(`${next}-01`, '00:00', tz);
+  const nextDay = zonedLocalToUtc(addCalendarDays(`${next}-01`, 1), '00:00', tz);
+  return { from, to, nextDay };
+}
+
 export function hhmmToMinutes(s: string): number | null {
   const m = /^(\d{1,2}):(\d{2})$/.exec((s || '').trim());
   if (!m) return null;

@@ -12,6 +12,7 @@ import { assertBranchAccess, scopedBranchIds } from '../../common/branch-scope';
 import { accountingPeriodOf, assertPeriodOpenForBranch } from '../../common/accounting-period';
 import { toNumber } from '../../common/money';
 import { toCsv, toExcelXml } from '../../common/export-safe';
+import { HrmService } from '../hrm/hrm.service';
 
 const DEFAULT_CATEGORIES: Array<{
   name: string;
@@ -47,6 +48,7 @@ export class FinanceService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
+    private readonly hrm: HrmService,
   ) {}
 
   periodOf(date: Date | string) {
@@ -491,67 +493,94 @@ export class FinanceService {
     id: string,
     dto: { amount: number; cashAccountType?: CashAccountType; idempotencyKey?: string; occurredAt?: string },
   ) {
+    if (!dto.idempotencyKey) throw new BadRequestException('Thiếu idempotencyKey');
+    const accountType = dto.cashAccountType ?? 'BANK';
+    const replay = await this.prisma.payablePayment.findFirst({
+      where: { tenantId: user.tenantId, idempotencyKey: dto.idempotencyKey },
+    });
+    if (replay) {
+      if (
+        replay.payableId !== id ||
+        toNumber(replay.amount) !== dto.amount ||
+        (replay.cashAccountType ?? 'BANK') !== accountType
+      ) {
+        throw new BadRequestException('idempotencyKey đã dùng với nội dung khác');
+      }
+      return this.listPayables(user);
+    }
     const row = await this.prisma.supplierPayable.findFirst({ where: { id, tenantId: user.tenantId } });
     if (!row) throw new NotFoundException('Không tìm thấy công nợ');
-    if (dto.idempotencyKey) {
-      const replay = await this.prisma.payablePayment.findFirst({
-        where: { tenantId: user.tenantId, idempotencyKey: dto.idempotencyKey },
-      });
-      if (replay) return this.listPayables(user);
-    }
     const occurredAt = dto.occurredAt ? new Date(dto.occurredAt) : new Date();
-    const remaining = toNumber(row.amount) - toNumber(row.paidAmount);
-    if (dto.amount <= 0 || dto.amount > remaining) throw new BadRequestException('Số tiền thanh toán không hợp lệ');
     const doc = await this.prisma.stockDoc.findFirst({ where: { id: row.stockDocId, tenantId: user.tenantId } });
     if (!doc) throw new BadRequestException('Không tìm thấy phiếu nhập của công nợ');
     assertBranchAccess(user, doc.branchId);
     await this.assertPeriodOpen(user.tenantId, occurredAt, doc.branchId);
-    const accountType = dto.cashAccountType ?? 'BANK';
     const account = await this.cashAccount(user.tenantId, doc.branchId, accountType);
     await this.ensureDefaults(user.tenantId);
     const category =
       (await this.prisma.financeCategory.findFirst({ where: { tenantId: user.tenantId, name: 'Giá vốn' } })) ??
       (await this.prisma.financeCategory.findFirst({ where: { tenantId: user.tenantId, type: 'EXPENSE' } }));
     if (!category) throw new BadRequestException('Chưa có khoản mục chi');
-    await this.prisma.$transaction(async (tx) => {
-      const entry = await tx.cashbookEntry.create({
-        data: {
-          tenantId: user.tenantId,
-          branchId: doc.branchId,
-          cashAccountId: account.id,
-          categoryId: category.id,
-          direction: 'OUT',
-          amount: dto.amount,
-          occurredAt,
-          status: 'APPROVED',
-          source: 'PAYABLE',
-          period: await this.periodOfBranch(user.tenantId, doc.branchId, occurredAt),
-          note: row.id,
-          createdById: user.sub,
-          approvedById: user.sub,
-        },
+    try {
+      await this.prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT id FROM supplier_payables WHERE id = ${id} FOR UPDATE`;
+        const locked = await tx.supplierPayable.findFirstOrThrow({ where: { id, tenantId: user.tenantId } });
+        const remaining = toNumber(locked.amount) - toNumber(locked.paidAmount);
+        if (dto.amount <= 0 || dto.amount > remaining) throw new BadRequestException('Số tiền thanh toán không hợp lệ');
+        const entry = await tx.cashbookEntry.create({
+          data: {
+            tenantId: user.tenantId,
+            branchId: doc.branchId,
+            cashAccountId: account.id,
+            categoryId: category.id,
+            direction: 'OUT',
+            amount: dto.amount,
+            occurredAt,
+            status: 'APPROVED',
+            source: 'PAYABLE',
+            period: await this.periodOfBranch(user.tenantId, doc.branchId, occurredAt),
+            note: row.id,
+            createdById: user.sub,
+            approvedById: user.sub,
+          },
+        });
+        await tx.cashAccount.update({
+          where: { id: account.id },
+          data: { balance: { decrement: dto.amount } },
+        });
+        await tx.payablePayment.create({
+          data: {
+            tenantId: user.tenantId,
+            payableId: id,
+            amount: dto.amount,
+            createdById: user.sub,
+            cashAccountType: accountType,
+            cashbookEntryId: entry.id,
+            idempotencyKey: dto.idempotencyKey,
+            paidAt: occurredAt,
+          },
+        });
+        await tx.supplierPayable.update({
+          where: { id },
+          data: { paidAmount: { increment: dto.amount } },
+        });
       });
-      await tx.cashAccount.update({
-        where: { id: account.id },
-        data: { balance: { decrement: dto.amount } },
+    } catch (err) {
+      const again = await this.prisma.payablePayment.findFirst({
+        where: { tenantId: user.tenantId, idempotencyKey: dto.idempotencyKey },
       });
-      await tx.payablePayment.create({
-        data: {
-          tenantId: user.tenantId,
-          payableId: id,
-          amount: dto.amount,
-          createdById: user.sub,
-          cashAccountType: accountType,
-          cashbookEntryId: entry.id,
-          idempotencyKey: dto.idempotencyKey,
-          paidAt: occurredAt,
-        },
-      });
-      await tx.supplierPayable.update({
-        where: { id },
-        data: { paidAmount: { increment: dto.amount } },
-      });
-    });
+      if (again) {
+        if (
+          again.payableId !== id ||
+          toNumber(again.amount) !== dto.amount ||
+          (again.cashAccountType ?? 'BANK') !== accountType
+        ) {
+          throw new BadRequestException('idempotencyKey đã dùng với nội dung khác');
+        }
+        return this.listPayables(user);
+      }
+      throw err;
+    }
     await this.audit.append({
       tenantId: user.tenantId,
       branchId: doc.branchId,
@@ -569,9 +598,13 @@ export class FinanceService {
       where: { id: paymentId, payableId, tenantId: user.tenantId },
     });
     if (!payment) throw new NotFoundException('Không tìm thấy lần thanh toán');
-    if (payment.reversedAt) throw new BadRequestException('Lần thanh toán đã đảo');
     await this.assertPeriodOpen(user.tenantId, new Date());
     await this.prisma.$transaction(async (tx) => {
+      const claimed = await tx.payablePayment.updateMany({
+        where: { id: payment.id, tenantId: user.tenantId, reversedAt: null },
+        data: { reversedAt: new Date() },
+      });
+      if (claimed.count === 0) throw new BadRequestException('Lần thanh toán đã đảo');
       if (payment.cashbookEntryId) {
         const entry = await tx.cashbookEntry.findFirst({ where: { id: payment.cashbookEntryId, tenantId: user.tenantId } });
         if (entry && entry.status === 'APPROVED') {
@@ -582,7 +615,6 @@ export class FinanceService {
           });
         }
       }
-      await tx.payablePayment.update({ where: { id: payment.id }, data: { reversedAt: new Date() } });
       await tx.supplierPayable.update({
         where: { id: payableId },
         data: { paidAmount: { decrement: payment.amount } },
@@ -777,13 +809,16 @@ export class FinanceService {
         period: from.slice(0, 7),
       },
     });
+    const period = from.slice(0, 7);
+    const lastDay = new Date(Date.UTC(Number(period.slice(0, 4)), Number(period.slice(5, 7)), 0)).getUTCDate();
+    const fullMonth = from === `${period}-01` && to === `${period}-${String(lastDay).padStart(2, '0')}`;
     let labor = 0;
     let laborProvisional = true;
-    if (lockedLabor.length) {
+    if (lockedLabor.length && fullMonth) {
       labor = lockedLabor.reduce((s, r) => s + toNumber(r.laborCost), 0);
       laborProvisional = false;
     } else {
-      labor = await this.provisionalLabor(tenantId, branchIds, from, to);
+      labor = await this.hrm.laborForBranches(tenantId, branchIds, from, to);
     }
     const entries = await this.prisma.cashbookEntry.findMany({
       where: {

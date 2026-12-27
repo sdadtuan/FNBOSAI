@@ -126,6 +126,7 @@ model Tenant {
   payrollLines         PayrollLine[]
   salaryAdvances       SalaryAdvance[]
   payrollAdjustments   PayrollAdjustment[]
+  payrollPayments      PayrollPayment[]
 
   @@map("tenants")
 }
@@ -1568,6 +1569,7 @@ model ShiftTemplate {
   startTime    String   @map("start_time")
   endTime      String   @map("end_time")
   breakMinutes Int      @default(0) @map("break_minutes")
+  minStaff     Int      @default(1) @map("min_staff")
   createdAt    DateTime @default(now()) @map("created_at")
   updatedAt    DateTime @updatedAt @map("updated_at")
 
@@ -1625,6 +1627,8 @@ model AttendanceAdjustment {
   employeeId String   @map("employee_id")
   workDate   DateTime @map("work_date") @db.Date
   reason     String
+  requestedIn String? @map("requested_in")
+  requestedOut String? @map("requested_out")
   status     String   @default("PENDING")
   requestedBy String  @map("requested_by")
   approvedBy String?  @map("approved_by")
@@ -1679,6 +1683,7 @@ model PayRule {
   overtimeMultiplier   Decimal  @default(1.5) @map("overtime_multiplier") @db.Decimal(8, 2)
   latePenaltyPerMin    Decimal  @default(0) @map("late_penalty_per_min") @db.Decimal(18, 2)
   lateGraceMinutes     Int      @default(5) @map("late_grace_minutes")
+  latePenaltyMax       Decimal  @default(200000) @map("late_penalty_max") @db.Decimal(18, 2)
   laborCostTargetPct   Decimal  @default(20) @map("labor_cost_target_pct") @db.Decimal(8, 2)
   createdAt            DateTime @default(now()) @map("created_at")
   updatedAt            DateTime @updatedAt @map("updated_at")
@@ -1703,10 +1708,29 @@ model PayrollRun {
   tenant Tenant        @relation(fields: [tenantId], references: [id])
   branch Branch        @relation(fields: [branchId], references: [id])
   lines  PayrollLine[]
+  payments PayrollPayment[]
 
   @@unique([tenantId, branchId, period])
   @@index([tenantId])
   @@map("payroll_runs")
+}
+
+model PayrollPayment {
+  id              String   @id @default(uuid())
+  tenantId        String   @map("tenant_id")
+  payrollRunId    String   @unique @map("payroll_run_id")
+  cashbookEntryId String?  @map("cashbook_entry_id")
+  amount          Decimal  @db.Decimal(18, 2)
+  cashAccountType String   @map("cash_account_type")
+  createdById     String   @map("created_by_id")
+  createdAt       DateTime @default(now()) @map("created_at")
+
+  tenant     Tenant     @relation(fields: [tenantId], references: [id])
+  payrollRun PayrollRun @relation(fields: [payrollRunId], references: [id])
+
+  @@unique([tenantId, payrollRunId])
+  @@index([tenantId])
+  @@map("payroll_payments")
 }
 
 model PayrollLine {
@@ -1739,6 +1763,7 @@ model SalaryAdvance {
   period          String
   amount          Decimal  @db.Decimal(18, 2)
   cashbookEntryId String?  @map("cashbook_entry_id")
+  idempotencyKey  String?  @map("idempotency_key")
   createdById     String   @map("created_by_id")
   createdAt       DateTime @default(now()) @map("created_at")
 
@@ -1746,6 +1771,7 @@ model SalaryAdvance {
   branch   Branch   @relation(fields: [branchId], references: [id])
   employee Employee @relation(fields: [employeeId], references: [id])
 
+  @@unique([tenantId, idempotencyKey])
   @@index([tenantId, employeeId, period])
   @@map("salary_advances")
 }
@@ -1759,10 +1785,12 @@ model PayrollAdjustment {
   amount       Decimal  @db.Decimal(18, 2)
   reason       String
   createdById  String   @map("created_by_id")
+  appliedAt    DateTime? @map("applied_at")
   createdAt    DateTime @default(now()) @map("created_at")
 
   tenant Tenant @relation(fields: [tenantId], references: [id])
 
+  @@unique([tenantId, payrollRunId, employeeId, period, reason])
   @@index([tenantId])
   @@map("payroll_adjustments")
 }

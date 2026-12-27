@@ -58,6 +58,24 @@ export class ReverseCashbookDto {
   occurredAt?: string;
 }
 
+export class PayablePayDto {
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0.01)
+  amount!: number;
+
+  @IsString()
+  idempotencyKey!: string;
+
+  @IsOptional()
+  @IsIn(['CASH', 'BANK', 'QR'])
+  cashAccountType?: 'CASH' | 'BANK' | 'QR';
+
+  @IsOptional()
+  @IsString()
+  occurredAt?: string;
+}
+
 export class PeriodDto {
   @IsString()
   period!: string;
