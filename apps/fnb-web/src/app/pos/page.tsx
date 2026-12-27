@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { api, clearSession, getUser, vnd } from '@/lib/api';
+import { api, clearSession, getUser, SessionUser, vnd } from '@/lib/api';
 import {
   cacheMenu,
   enqueueBill,
@@ -58,7 +58,7 @@ type Order = {
 const DENOMS = [500000, 200000, 100000, 50000, 20000, 10000, 5000, 2000, 1000];
 
 export default function PosPage() {
-  const user = getUser();
+  const [user] = useState<SessionUser | null>(() => getUser());
   const branchId = user?.branchId || user?.branchIds[0] || '';
   const [menu, setMenu] = useState<Menu | null>(null);
   const [catId, setCatId] = useState('');
@@ -81,6 +81,7 @@ export default function PosPage() {
   const [tab, setTab] = useState<'sell' | 'shift' | 'bills'>('sell');
   const [counts, setCounts] = useState<Record<number, number>>({});
   const [managerPin, setManagerPin] = useState('');
+  const [stockWarn, setStockWarn] = useState<{ name: string; qtyBase: number; minQty: number }[]>([]);
   const deviceId = typeof window !== 'undefined' ? getDeviceId() : 'ssr';
 
   const persistCart = useCallback(
@@ -128,6 +129,10 @@ export default function PosPage() {
         setMenu(data);
         setCatId(data.categories[0]?.id ?? '');
         await cacheMenu(user.tenantId, branchId, deviceId, data);
+        const warns = await api<{ name: string; qtyBase: number; minQty: number }[]>(
+          `/pos/branches/${branchId}/stock-warnings`,
+        );
+        setStockWarn(warns);
       } catch {
         const cached = await readMenu<Menu>(user.tenantId, branchId, deviceId);
         if (cached) {
@@ -288,8 +293,13 @@ export default function PosPage() {
   }
 
   async function searchBills() {
-    const rows = await api<Order[]>(`/pos/orders?branchId=${branchId}&q=${encodeURIComponent(q)}`);
-    setBills(rows);
+    try {
+      const rows = await api<Order[]>(`/pos/orders?branchId=${branchId}&q=${encodeURIComponent(q)}`);
+      setBills(rows);
+      setMsg(rows.length ? `Tìm thấy ${rows.length} bill` : 'Không có bill phù hợp');
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : 'Không tìm được bill');
+    }
   }
 
   async function closeShift() {
@@ -336,11 +346,16 @@ export default function PosPage() {
         <div className="flex gap-2">
           <button className="btn" onClick={() => setTab('sell')}>Bán hàng</button>
           <button className="btn" onClick={() => { setTab('shift'); }}>Ca/Quỹ</button>
-          <button className="btn" onClick={() => { setTab('bills'); searchBills().catch(() => undefined); }}>Bill</button>
+          <button className="btn" onClick={() => { setTab('bills'); void searchBills(); }}>Bill</button>
           <button className="btn btn-ghost" onClick={() => { clearSession(); window.location.href = '/pos/pin'; }}>Khoá</button>
         </div>
       </header>
       {msg && <div className="badge b-warn mb-3">{msg}</div>}
+      {stockWarn.length > 0 && (
+        <div className="badge b-warn mb-3">
+          Tồn thấp: {stockWarn.map((w) => `${w.name} (${w.qtyBase}/${w.minQty})`).join(', ')}
+        </div>
+      )}
 
       {tab === 'sell' && (
         <div className="grid gap-4" style={{ gridTemplateColumns: '1.4fr 0.8fr' }}>

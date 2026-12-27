@@ -19,6 +19,8 @@ import { serializeDecimals, toDecimal, toNumber } from '../../../common/money';
 import { PricingService, LineInput } from '../pricing/pricing.service';
 import { ShiftsService } from '../shifts/shifts.service';
 import { PrintService } from '../print/print.service';
+import { InventoryService } from '../../inventory/inventory.service';
+import { COST_VIEW_ROLES } from '../../../common/types';
 import { PAYMENT_PAID_HOOK, PaymentPaidHook } from '../payments/payment-hook';
 import {
   CreateOrderDto,
@@ -39,6 +41,7 @@ export class OrdersService {
     private readonly shifts: ShiftsService,
     private readonly print: PrintService,
     @Inject(PAYMENT_PAID_HOOK) private readonly paidHook: PaymentPaidHook,
+    private readonly inventory: InventoryService,
   ) {}
 
   private include = {
@@ -55,7 +58,23 @@ export class OrdersService {
     });
     if (!order) throw new NotFoundException('Không tìm thấy đơn');
     assertBranchAccess(user, order.branchId);
+    if (!COST_VIEW_ROLES.includes(user.roleCode)) {
+      return {
+        ...order,
+        lines: order.lines.map((l) => ({ ...l, costTotal: undefined, bomSnapshot: undefined })),
+      };
+    }
     return order;
+  }
+
+  async setPrep(user: AuthUser, orderId: string, lineId: string, prepStatus: 'QUEUED' | 'IN_PROGRESS' | 'DONE') {
+    const order = await this.get(user, orderId);
+    const line = await this.prisma.orderLine.findFirst({
+      where: { id: lineId, orderId, tenantId: user.tenantId },
+    });
+    if (!line) throw new NotFoundException('Không tìm thấy dòng món');
+    await this.prisma.orderLine.update({ where: { id: lineId }, data: { prepStatus } });
+    return this.get(user, order.id);
   }
 
   async list(user: AuthUser, branchId: string, q?: string, status?: string) {
@@ -267,6 +286,7 @@ export class OrdersService {
       });
       if (again) return again.responseJson;
 
+      await tx.$queryRaw`SELECT id FROM orders WHERE id = ${id} AND tenant_id = ${user.tenantId} FOR UPDATE`;
       const locked = await tx.order.findFirst({
         where: { id, tenantId: user.tenantId },
       });
@@ -303,6 +323,7 @@ export class OrdersService {
         branchId: locked.branchId,
         orderId: locked.id,
         shiftId: locked.shiftId,
+        offline: Boolean(dto.offline),
       });
 
       if (mismatch) {
@@ -393,6 +414,10 @@ export class OrdersService {
     );
     const nextStatus = dto.type === 'REFUND' ? 'REFUNDED' : 'VOIDED';
     await this.prisma.$transaction(async (tx) => {
+      const already = await tx.orderVoidRefund.findFirst({
+        where: { tenantId: user.tenantId, orderId: id },
+      });
+      if (already) return;
       await tx.orderVoidRefund.create({
         data: {
           tenantId: user.tenantId,
@@ -407,6 +432,12 @@ export class OrdersService {
       await tx.order.update({
         where: { id },
         data: { status: nextStatus },
+      });
+      await this.inventory.reverseForVoid(tx, {
+        tenantId: user.tenantId,
+        branchId: order.branchId,
+        orderId: id,
+        actorId: manager.id,
       });
     });
     await this.audit.append({

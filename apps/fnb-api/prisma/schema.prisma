@@ -51,6 +51,7 @@ model Tenant {
   status    TenantStatus @default(ACTIVE)
   timezone  String       @default("Asia/Ho_Chi_Minh")
   currency  String       @default("VND")
+  allowNegativeStock Boolean @default(true) @map("allow_negative_stock")
   createdAt DateTime     @default(now()) @map("created_at")
   updatedAt DateTime     @updatedAt @map("updated_at")
 
@@ -84,6 +85,19 @@ model Tenant {
   printTemplates       PrintTemplate[]
   shiftAdjustments     ShiftAdjustment[]
   offlinePriceMismatches OfflinePriceMismatch[]
+  ingredients          Ingredient[]
+  ingredientUnits      IngredientUnit[]
+  recipes              Recipe[]
+  recipeLines          RecipeLine[]
+  warehouses           Warehouse[]
+  stockBalances        StockBalance[]
+  stockDocs            StockDoc[]
+  stockDocLines        StockDocLine[]
+  stockCounts          StockCount[]
+  stockCountLines      StockCountLine[]
+  stockLedgers         StockLedger[]
+  stockThresholds      StockThreshold[]
+  outboxEvents         OutboxEvent[]
 
   @@map("tenants")
 }
@@ -114,6 +128,8 @@ model Branch {
   payments         Payment[]
   printJobs        PrintJob[]
   printTemplates   PrintTemplate[]
+  warehouses       Warehouse[]
+  stockDocs        StockDoc[]
 
   @@unique([tenantId, code])
   @@index([tenantId])
@@ -473,6 +489,39 @@ enum PrintJobStatus {
   FAILED
 }
 
+enum BaseUnit {
+  ML
+  G
+  PIECE
+}
+
+enum PrepStatus {
+  QUEUED
+  IN_PROGRESS
+  DONE
+}
+
+enum StockDocType {
+  RECEIPT
+  ISSUE
+  SALE_BOM
+  RETURN
+  WASTE
+  STOCKTAKE
+  ADJUST
+}
+
+enum StockDocStatus {
+  DRAFT
+  POSTED
+}
+
+enum StockCountStatus {
+  DRAFT
+  PENDING
+  APPROVED
+}
+
 model Device {
   id        String     @id @default(uuid())
   tenantId  String     @map("tenant_id")
@@ -577,6 +626,8 @@ model Order {
   discountReason   String?     @map("discount_reason")
   discountApprovedBy String?   @map("discount_approved_by")
   paidAt           DateTime?   @map("paid_at")
+  stockPosted      Boolean     @default(false) @map("stock_posted")
+  stockNeedsReview Boolean     @default(false) @map("stock_needs_review")
   createdById      String      @map("created_by")
   createdAt        DateTime    @default(now()) @map("created_at")
   updatedAt        DateTime    @updatedAt @map("updated_at")
@@ -611,6 +662,9 @@ model OrderLine {
   qty          Int
   unitPrice    Decimal  @map("unit_price") @db.Decimal(18, 0)
   lineTotal    Decimal  @map("line_total") @db.Decimal(18, 0)
+  costTotal    Decimal  @default(0) @map("cost_total") @db.Decimal(18, 4)
+  bomSnapshot  Json?    @map("bom_snapshot")
+  prepStatus   PrepStatus @default(QUEUED) @map("prep_status")
   note         String?
   createdAt    DateTime @default(now()) @map("created_at")
 
@@ -772,4 +826,263 @@ model OfflinePriceMismatch {
 
   @@index([tenantId])
   @@map("offline_price_mismatches")
+}
+
+model Ingredient {
+  id        String   @id @default(uuid())
+  tenantId  String   @map("tenant_id")
+  sku       String
+  name      String
+  baseUnit  BaseUnit @map("base_unit")
+  groupName String?  @map("group_name")
+  minQty    Decimal  @default(0) @map("min_qty") @db.Decimal(18, 3)
+  isActive  Boolean  @default(true) @map("is_active")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  tenant     Tenant           @relation(fields: [tenantId], references: [id])
+  units      IngredientUnit[]
+  recipeLines RecipeLine[]
+  balances   StockBalance[]
+  docLines   StockDocLine[]
+  countLines StockCountLine[]
+  ledgers    StockLedger[]
+  thresholds StockThreshold[]
+
+  @@unique([tenantId, sku])
+  @@index([tenantId])
+  @@map("ingredients")
+}
+
+model IngredientUnit {
+  id            String  @id @default(uuid())
+  tenantId      String  @map("tenant_id")
+  ingredientId  String  @map("ingredient_id")
+  name          String
+  factorToBase  Decimal @map("factor_to_base") @db.Decimal(18, 6)
+
+  tenant     Tenant     @relation(fields: [tenantId], references: [id])
+  ingredient Ingredient @relation(fields: [ingredientId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, ingredientId, name])
+  @@index([tenantId])
+  @@map("ingredient_units")
+}
+
+model Warehouse {
+  id        String   @id @default(uuid())
+  tenantId  String   @map("tenant_id")
+  branchId  String   @map("branch_id")
+  name      String
+  isDefault Boolean  @default(true) @map("is_default")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  tenant     Tenant           @relation(fields: [tenantId], references: [id])
+  branch     Branch           @relation(fields: [branchId], references: [id])
+  balances   StockBalance[]
+  docs       StockDoc[]
+  counts     StockCount[]
+  ledgers    StockLedger[]
+  thresholds StockThreshold[]
+
+  @@unique([tenantId, branchId, name])
+  @@index([tenantId])
+  @@index([tenantId, branchId])
+  @@map("warehouses")
+}
+
+model Recipe {
+  id            String   @id @default(uuid())
+  tenantId      String   @map("tenant_id")
+  menuItemId    String?  @map("menu_item_id")
+  variantId     String?  @map("variant_id")
+  optionId      String?  @map("option_id")
+  version       Int      @default(1)
+  wastePct      Decimal  @default(0) @map("waste_pct") @db.Decimal(8, 3)
+  effectiveFrom DateTime @default(now()) @map("effective_from")
+  isActive      Boolean  @default(true) @map("is_active")
+  createdAt     DateTime @default(now()) @map("created_at")
+  updatedAt     DateTime @updatedAt @map("updated_at")
+
+  tenant Tenant       @relation(fields: [tenantId], references: [id])
+  lines  RecipeLine[]
+
+  @@index([tenantId])
+  @@index([tenantId, menuItemId, variantId])
+  @@index([tenantId, optionId])
+  @@map("recipes")
+}
+
+model RecipeLine {
+  id           String  @id @default(uuid())
+  tenantId     String  @map("tenant_id")
+  recipeId     String  @map("recipe_id")
+  ingredientId String  @map("ingredient_id")
+  qtyBase      Decimal @map("qty_base") @db.Decimal(18, 3)
+
+  tenant     Tenant     @relation(fields: [tenantId], references: [id])
+  recipe     Recipe     @relation(fields: [recipeId], references: [id], onDelete: Cascade)
+  ingredient Ingredient @relation(fields: [ingredientId], references: [id])
+
+  @@index([tenantId])
+  @@index([tenantId, recipeId])
+  @@map("recipe_lines")
+}
+
+model StockBalance {
+  id           String   @id @default(uuid())
+  tenantId     String   @map("tenant_id")
+  warehouseId  String   @map("warehouse_id")
+  ingredientId String   @map("ingredient_id")
+  qtyBase      Decimal  @default(0) @map("qty_base") @db.Decimal(18, 3)
+  avgCost      Decimal  @default(0) @map("avg_cost") @db.Decimal(18, 4)
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  tenant     Tenant     @relation(fields: [tenantId], references: [id])
+  warehouse  Warehouse  @relation(fields: [warehouseId], references: [id])
+  ingredient Ingredient @relation(fields: [ingredientId], references: [id])
+
+  @@unique([warehouseId, ingredientId])
+  @@index([tenantId])
+  @@index([tenantId, warehouseId])
+  @@map("stock_balances")
+}
+
+model StockDoc {
+  id           String         @id @default(uuid())
+  tenantId     String         @map("tenant_id")
+  branchId     String         @map("branch_id")
+  warehouseId  String         @map("warehouse_id")
+  docNo        String         @map("doc_no")
+  docType      StockDocType   @map("doc_type")
+  status       StockDocStatus @default(DRAFT)
+  refOrderId   String?        @map("ref_order_id")
+  refDocId     String?        @map("ref_doc_id")
+  supplierName String?        @map("supplier_name")
+  note         String?
+  postedAt     DateTime?      @map("posted_at")
+  postedBy     String?        @map("posted_by")
+  createdAt    DateTime       @default(now()) @map("created_at")
+  updatedAt    DateTime       @updatedAt @map("updated_at")
+
+  tenant    Tenant         @relation(fields: [tenantId], references: [id])
+  branch    Branch         @relation(fields: [branchId], references: [id])
+  warehouse Warehouse      @relation(fields: [warehouseId], references: [id])
+  lines     StockDocLine[]
+
+  @@unique([tenantId, docNo])
+  @@index([tenantId])
+  @@index([tenantId, branchId, createdAt])
+  @@index([tenantId, refOrderId])
+  @@map("stock_docs")
+}
+
+model StockDocLine {
+  id           String    @id @default(uuid())
+  tenantId     String    @map("tenant_id")
+  stockDocId   String    @map("stock_doc_id")
+  ingredientId String    @map("ingredient_id")
+  qtyBase      Decimal   @map("qty_base") @db.Decimal(18, 3)
+  unitCost     Decimal   @default(0) @map("unit_cost") @db.Decimal(18, 4)
+  amount       Decimal   @default(0) @db.Decimal(18, 4)
+  lotNo        String?   @map("lot_no")
+  expiryDate   DateTime? @map("expiry_date")
+  inputQty     Decimal?  @map("input_qty") @db.Decimal(18, 3)
+  inputUnit    String?   @map("input_unit")
+
+  tenant     Tenant     @relation(fields: [tenantId], references: [id])
+  stockDoc   StockDoc   @relation(fields: [stockDocId], references: [id], onDelete: Cascade)
+  ingredient Ingredient @relation(fields: [ingredientId], references: [id])
+
+  @@index([tenantId])
+  @@index([tenantId, stockDocId])
+  @@map("stock_doc_lines")
+}
+
+model StockCount {
+  id          String           @id @default(uuid())
+  tenantId    String           @map("tenant_id")
+  warehouseId String           @map("warehouse_id")
+  status      StockCountStatus @default(DRAFT)
+  createdBy   String           @map("created_by")
+  approvedBy  String?          @map("approved_by")
+  createdAt   DateTime         @default(now()) @map("created_at")
+  updatedAt   DateTime         @updatedAt @map("updated_at")
+
+  tenant    Tenant           @relation(fields: [tenantId], references: [id])
+  warehouse Warehouse        @relation(fields: [warehouseId], references: [id])
+  lines     StockCountLine[]
+
+  @@index([tenantId])
+  @@map("stock_counts")
+}
+
+model StockCountLine {
+  id           String  @id @default(uuid())
+  tenantId     String  @map("tenant_id")
+  stockCountId String  @map("stock_count_id")
+  ingredientId String  @map("ingredient_id")
+  bookQty      Decimal @map("book_qty") @db.Decimal(18, 3)
+  countedQty   Decimal @map("counted_qty") @db.Decimal(18, 3)
+
+  tenant     Tenant     @relation(fields: [tenantId], references: [id])
+  stockCount StockCount @relation(fields: [stockCountId], references: [id], onDelete: Cascade)
+  ingredient Ingredient @relation(fields: [ingredientId], references: [id])
+
+  @@index([tenantId])
+  @@map("stock_count_lines")
+}
+
+model StockLedger {
+  id           String   @id @default(uuid())
+  tenantId     String   @map("tenant_id")
+  warehouseId  String   @map("warehouse_id")
+  ingredientId String   @map("ingredient_id")
+  stockDocId   String   @map("stock_doc_id")
+  qtyChange    Decimal  @map("qty_change") @db.Decimal(18, 3)
+  qtyAfter     Decimal  @map("qty_after") @db.Decimal(18, 3)
+  unitCost     Decimal  @map("unit_cost") @db.Decimal(18, 4)
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  tenant     Tenant     @relation(fields: [tenantId], references: [id])
+  warehouse  Warehouse  @relation(fields: [warehouseId], references: [id])
+  ingredient Ingredient @relation(fields: [ingredientId], references: [id])
+
+  @@index([tenantId])
+  @@index([tenantId, warehouseId, ingredientId, createdAt])
+  @@map("stock_ledger")
+}
+
+model StockThreshold {
+  id           String  @id @default(uuid())
+  tenantId     String  @map("tenant_id")
+  warehouseId  String  @map("warehouse_id")
+  ingredientId String  @map("ingredient_id")
+  minQty       Decimal @map("min_qty") @db.Decimal(18, 3)
+
+  tenant     Tenant     @relation(fields: [tenantId], references: [id])
+  warehouse  Warehouse  @relation(fields: [warehouseId], references: [id])
+  ingredient Ingredient @relation(fields: [ingredientId], references: [id])
+
+  @@unique([warehouseId, ingredientId])
+  @@index([tenantId])
+  @@map("stock_thresholds")
+}
+
+model OutboxEvent {
+  id          String    @id @default(uuid())
+  tenantId    String    @map("tenant_id")
+  eventType   String    @map("event_type")
+  payloadJson Json      @map("payload_json")
+  status      String    @default("PENDING")
+  attempts    Int       @default(0)
+  createdAt   DateTime  @default(now()) @map("created_at")
+  sentAt      DateTime? @map("sent_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+
+  @@index([tenantId])
+  @@index([tenantId, status])
+  @@map("outbox_events")
 }

@@ -37,3 +37,28 @@ export const SHIFT_APPROVE_ROLES: RoleCode[] = [
   'BRANCH_MANAGER',
 ];
 export const CASHIER_DISCOUNT_LIMIT_PCT = 10;
+export const INVENTORY_WRITE_ROLES: RoleCode[] = [
+  'OWNER',
+  'CHAIN_MANAGER',
+  'BRANCH_MANAGER',
+  'WAREHOUSE',
+];
+export const INVENTORY_APPROVE_ROLES: RoleCode[] = [
+  'OWNER',
+  'CHAIN_MANAGER',
+  'BRANCH_MANAGER',
+];
+export const INVENTORY_VIEW_ROLES: RoleCode[] = [
+  'OWNER',
+  'CHAIN_MANAGER',
+  'BRANCH_MANAGER',
+  'WAREHOUSE',
+  'ACCOUNTANT_HR',
+];
+export const COST_VIEW_ROLES: RoleCode[] = [
+  'OWNER',
+  'CHAIN_MANAGER',
+  'BRANCH_MANAGER',
+  'WAREHOUSE',
+  'ACCOUNTANT_HR',
+];

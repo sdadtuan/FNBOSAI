@@ -1,0 +1,875 @@
+import {
+  BadRequestException,
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+import { Prisma, StockDocType } from '@prisma/client';
+import { randomUUID } from 'crypto';
+import { PrismaService } from '../../prisma/prisma.service';
+import { AuditService } from '../core/audit/audit.service';
+import {
+  AuthUser,
+  COST_VIEW_ROLES,
+  INVENTORY_APPROVE_ROLES,
+} from '../../common/types';
+import { assertBranchAccess, scopedBranchIds } from '../../common/branch-scope';
+import { toNumber } from '../../common/money';
+
+type Tx = Prisma.TransactionClient;
+
+@Injectable()
+export class InventoryService {
+  failNextDeduction = false;
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly audit: AuditService,
+  ) {}
+
+  hideCost<T>(user: AuthUser, payload: T): T {
+    if (COST_VIEW_ROLES.includes(user.roleCode)) return payload;
+    return JSON.parse(
+      JSON.stringify(payload, (key, value) =>
+        ['avgCost', 'unitCost', 'costTotal', 'amount'].includes(key) ? undefined : value,
+      ),
+    ) as T;
+  }
+
+  async defaultWarehouse(tenantId: string, branchId: string, tx: Tx | PrismaService = this.prisma) {
+    const wh = await tx.warehouse.findFirst({
+      where: { tenantId, branchId, isDefault: true },
+    });
+    if (!wh) throw new BadRequestException('Chi nhánh chưa có kho mặc định');
+    return wh;
+  }
+
+  listIngredients(tenantId: string) {
+    return this.prisma.ingredient.findMany({
+      where: { tenantId },
+      include: { units: true },
+      orderBy: { name: 'asc' },
+    });
+  }
+
+  async createIngredient(
+    user: AuthUser,
+    dto: { sku: string; name: string; baseUnit: 'ML' | 'G' | 'PIECE'; minQty?: number; groupName?: string },
+  ) {
+    const row = await this.prisma.ingredient.create({
+      data: {
+        tenantId: user.tenantId,
+        sku: dto.sku,
+        name: dto.name,
+        baseUnit: dto.baseUnit,
+        minQty: dto.minQty ?? 0,
+        groupName: dto.groupName,
+      },
+    });
+    await this.audit.append({
+      tenantId: user.tenantId,
+      actorId: user.sub,
+      action: 'INGREDIENT_CREATE',
+      entityType: 'Ingredient',
+      entityId: row.id,
+    });
+    return row;
+  }
+
+  async addUnit(user: AuthUser, ingredientId: string, name: string, factorToBase: number) {
+    if (!(factorToBase > 0)) throw new BadRequestException('Hệ số quy đổi phải lớn hơn 0');
+    const ing = await this.prisma.ingredient.findFirst({
+      where: { id: ingredientId, tenantId: user.tenantId },
+    });
+    if (!ing) throw new NotFoundException('Không tìm thấy nguyên liệu');
+    return this.prisma.ingredientUnit.create({
+      data: { tenantId: user.tenantId, ingredientId, name, factorToBase },
+    });
+  }
+
+  listRecipes(tenantId: string) {
+    return this.prisma.recipe.findMany({
+      where: { tenantId, isActive: true },
+      include: { lines: { include: { ingredient: true } } },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  async upsertRecipe(
+    user: AuthUser,
+    dto: {
+      menuItemId?: string;
+      variantId?: string;
+      optionId?: string;
+      wastePct?: number;
+      effectiveFrom?: string;
+      lines: { ingredientId: string; qtyBase: number }[];
+    },
+  ) {
+    if (!dto.lines?.length) throw new BadRequestException('BOM phải có nguyên liệu');
+    for (const line of dto.lines) {
+      const ing = await this.prisma.ingredient.findFirst({
+        where: { id: line.ingredientId, tenantId: user.tenantId },
+      });
+      if (!ing) throw new BadRequestException('Nguyên liệu không thuộc tenant');
+    }
+    if (dto.menuItemId) {
+      const item = await this.prisma.menuItem.findFirst({
+        where: { id: dto.menuItemId, tenantId: user.tenantId },
+      });
+      if (!item) throw new BadRequestException('Món không thuộc tenant');
+    }
+    const last = await this.prisma.recipe.findFirst({
+      where: {
+        tenantId: user.tenantId,
+        menuItemId: dto.menuItemId ?? null,
+        variantId: dto.variantId ?? null,
+        optionId: dto.optionId ?? null,
+      },
+      orderBy: { version: 'desc' },
+    });
+    if (last) {
+      await this.prisma.recipe.update({ where: { id: last.id }, data: { isActive: false } });
+    }
+    return this.prisma.recipe.create({
+      data: {
+        tenantId: user.tenantId,
+        menuItemId: dto.menuItemId,
+        variantId: dto.variantId,
+        optionId: dto.optionId,
+        version: (last?.version ?? 0) + 1,
+        wastePct: dto.wastePct ?? 0,
+        effectiveFrom: dto.effectiveFrom ? new Date(dto.effectiveFrom) : new Date(),
+        lines: {
+          create: dto.lines.map((l) => ({
+            tenantId: user.tenantId,
+            ingredientId: l.ingredientId,
+            qtyBase: l.qtyBase,
+          })),
+        },
+      },
+      include: { lines: true },
+    });
+  }
+
+  async assertItemBomComplete(
+    tenantId: string,
+    menuItemId: string,
+    tx: Tx | PrismaService = this.prisma,
+  ) {
+    const item = await tx.menuItem.findFirst({
+      where: { id: menuItemId, tenantId },
+      include: { variants: true },
+    });
+    if (!item?.trackStock) return;
+    for (const variant of item.variants) {
+      const recipe = await this.activeRecipe(tenantId, item.id, variant.id, null, tx);
+      if (!recipe) {
+        throw new BadRequestException(`Món ${item.name} size ${variant.name} chưa có BOM`);
+      }
+    }
+  }
+
+  async activeRecipe(
+    tenantId: string,
+    menuItemId: string | null,
+    variantId: string | null,
+    optionId: string | null,
+    tx: Tx | PrismaService = this.prisma,
+  ) {
+    return tx.recipe.findFirst({
+      where: {
+        tenantId,
+        isActive: true,
+        effectiveFrom: { lte: new Date() },
+        menuItemId,
+        variantId,
+        optionId,
+      },
+      include: { lines: true },
+      orderBy: { version: 'desc' },
+    });
+  }
+
+  async listWarehouses(user: AuthUser, branchId?: string) {
+    if (branchId) assertBranchAccess(user, branchId);
+    const ids = scopedBranchIds(user);
+    return this.prisma.warehouse.findMany({
+      where: {
+        tenantId: user.tenantId,
+        ...(branchId ? { branchId } : {}),
+        ...(ids ? { branchId: { in: ids } } : {}),
+      },
+      orderBy: { name: 'asc' },
+    });
+  }
+
+  async listBalances(user: AuthUser, branchId?: string) {
+    if (branchId) assertBranchAccess(user, branchId);
+    const ids = scopedBranchIds(user);
+    const warehouses = await this.prisma.warehouse.findMany({
+      where: {
+        tenantId: user.tenantId,
+        ...(branchId ? { branchId } : {}),
+        ...(ids ? { branchId: { in: ids } } : {}),
+      },
+    });
+    const rows = await this.prisma.stockBalance.findMany({
+      where: { tenantId: user.tenantId, warehouseId: { in: warehouses.map((w) => w.id) } },
+      include: { ingredient: true, warehouse: true },
+    });
+    return this.hideCost(user, rows);
+  }
+
+  async lowStock(user: AuthUser, branchId?: string) {
+    const balances = (await this.listBalances(user, branchId)) as Array<{
+      qtyBase: unknown;
+      ingredient: { minQty: unknown; name: string };
+      warehouse: { name: string };
+      ingredientId: string;
+      warehouseId: string;
+    }>;
+    const thresholds = await this.prisma.stockThreshold.findMany({
+      where: { tenantId: user.tenantId },
+    });
+    return balances.filter((b) => {
+      const th = thresholds.find(
+        (t) => t.warehouseId === b.warehouseId && t.ingredientId === b.ingredientId,
+      );
+      const min = th ? toNumber(th.minQty) : Number(b.ingredient.minQty);
+      return Number(b.qtyBase) < min;
+    });
+  }
+
+  async ledger(user: AuthUser, warehouseId: string, ingredientId?: string) {
+    const wh = await this.prisma.warehouse.findFirst({
+      where: { id: warehouseId, tenantId: user.tenantId },
+    });
+    if (!wh) throw new NotFoundException('Không tìm thấy kho');
+    assertBranchAccess(user, wh.branchId);
+    const rows = await this.prisma.stockLedger.findMany({
+      where: {
+        tenantId: user.tenantId,
+        warehouseId,
+        ...(ingredientId ? { ingredientId } : {}),
+      },
+      include: { ingredient: true },
+      orderBy: { createdAt: 'asc' },
+    });
+    return this.hideCost(user, rows);
+  }
+
+  async receive(
+    user: AuthUser,
+    dto: {
+      branchId: string;
+      supplierName: string;
+      docNo?: string;
+      lines: {
+        ingredientId: string;
+        qty: number;
+        unitName: string;
+        unitCost: number;
+        lotNo?: string;
+        expiryDate?: string;
+      }[];
+    },
+  ) {
+    assertBranchAccess(user, dto.branchId);
+    const posted = await this.prisma.$transaction(async (tx) => {
+      const wh = await this.defaultWarehouse(user.tenantId, dto.branchId, tx);
+      const lines = [];
+      for (const line of dto.lines) {
+        const ing = await tx.ingredient.findFirst({
+          where: { id: line.ingredientId, tenantId: user.tenantId },
+          include: { units: true },
+        });
+        if (!ing) throw new BadRequestException('Nguyên liệu không thuộc tenant');
+        let factor = 1;
+        if (line.unitName && line.unitName !== ing.baseUnit) {
+          const unit = ing.units.find((u) => u.name === line.unitName);
+          if (!unit) throw new BadRequestException(`Chưa khai báo đơn vị ${line.unitName}`);
+          factor = toNumber(unit.factorToBase);
+        }
+        const qtyBase = line.qty * factor;
+        const unitCostBase = factor ? line.unitCost / factor : line.unitCost;
+        lines.push({
+          ingredientId: ing.id,
+          qtyBase,
+          unitCost: unitCostBase,
+          amount: qtyBase * unitCostBase,
+          lotNo: line.lotNo,
+          expiryDate: line.expiryDate ? new Date(line.expiryDate) : null,
+          inputQty: line.qty,
+          inputUnit: line.unitName,
+        });
+      }
+      return this.postDoc(tx, {
+        tenantId: user.tenantId,
+        branchId: dto.branchId,
+        warehouseId: wh.id,
+        docType: 'RECEIPT',
+        postedBy: user.sub,
+        supplierName: dto.supplierName,
+        docNo: dto.docNo,
+        lines,
+        inbound: true,
+      });
+    });
+    await this.audit.append({
+      tenantId: user.tenantId,
+      branchId: dto.branchId,
+      actorId: user.sub,
+      action: 'STOCK_RECEIPT',
+      entityType: 'StockDoc',
+      entityId: posted.id,
+    });
+    return posted;
+  }
+
+  async waste(
+    user: AuthUser,
+    dto: { branchId: string; reason: string; lines: { ingredientId: string; qtyBase: number }[] },
+  ) {
+    if (!dto.reason?.trim()) throw new BadRequestException('Hao hụt bắt buộc có lý do');
+    assertBranchAccess(user, dto.branchId);
+    return this.prisma.$transaction(async (tx) => {
+      const wh = await this.defaultWarehouse(user.tenantId, dto.branchId, tx);
+      return this.postDoc(tx, {
+        tenantId: user.tenantId,
+        branchId: dto.branchId,
+        warehouseId: wh.id,
+        docType: 'WASTE',
+        postedBy: user.sub,
+        note: dto.reason,
+        inbound: false,
+        lines: dto.lines.map((l) => ({
+          ingredientId: l.ingredientId,
+          qtyBase: l.qtyBase,
+          unitCost: 0,
+          amount: 0,
+        })),
+      });
+    });
+  }
+
+  async createCount(
+    user: AuthUser,
+    dto: { branchId: string; lines: { ingredientId: string; countedQty: number }[] },
+  ) {
+    assertBranchAccess(user, dto.branchId);
+    const wh = await this.defaultWarehouse(user.tenantId, dto.branchId);
+    const lines = [];
+    for (const line of dto.lines) {
+      const bal = await this.prisma.stockBalance.findFirst({
+        where: { tenantId: user.tenantId, warehouseId: wh.id, ingredientId: line.ingredientId },
+      });
+      lines.push({
+        tenantId: user.tenantId,
+        ingredientId: line.ingredientId,
+        bookQty: bal?.qtyBase ?? 0,
+        countedQty: line.countedQty,
+      });
+    }
+    return this.prisma.stockCount.create({
+      data: {
+        tenantId: user.tenantId,
+        warehouseId: wh.id,
+        status: 'PENDING',
+        createdBy: user.sub,
+        lines: { create: lines },
+      },
+      include: { lines: true },
+    });
+  }
+
+  async approveCount(user: AuthUser, countId: string) {
+    if (!INVENTORY_APPROVE_ROLES.includes(user.roleCode)) {
+      throw new ForbiddenException('Chỉ quản lý được duyệt kiểm kê');
+    }
+    const count = await this.prisma.stockCount.findFirst({
+      where: { id: countId, tenantId: user.tenantId },
+      include: { lines: true, warehouse: true },
+    });
+    if (!count) throw new NotFoundException('Không tìm thấy phiếu kiểm kê');
+    assertBranchAccess(user, count.warehouse.branchId);
+    if (count.status === 'APPROVED') throw new BadRequestException('Phiếu kiểm kê đã duyệt');
+    const diffs = count.lines
+      .map((l) => ({
+        ingredientId: l.ingredientId,
+        qtyBase: toNumber(l.countedQty) - toNumber(l.bookQty),
+      }))
+      .filter((l) => l.qtyBase !== 0);
+    const doc = await this.prisma.$transaction(async (tx) => {
+      const posted =
+        diffs.length === 0
+          ? null
+          : await this.postDoc(tx, {
+              tenantId: user.tenantId,
+              branchId: count.warehouse.branchId,
+              warehouseId: count.warehouseId,
+              docType: 'STOCKTAKE',
+              postedBy: user.sub,
+              note: `Kiểm kê ${count.id}`,
+              inbound: true,
+              signed: true,
+              lines: diffs.map((d) => ({
+                ingredientId: d.ingredientId,
+                qtyBase: d.qtyBase,
+                unitCost: 0,
+                amount: 0,
+              })),
+            });
+      await tx.stockCount.update({
+        where: { id: count.id },
+        data: { status: 'APPROVED', approvedBy: user.sub },
+      });
+      return posted;
+    });
+    await this.audit.append({
+      tenantId: user.tenantId,
+      branchId: count.warehouse.branchId,
+      actorId: user.sub,
+      action: 'STOCK_COUNT_APPROVE',
+      entityType: 'StockCount',
+      entityId: count.id,
+    });
+    return { countId: count.id, doc };
+  }
+
+  async updatePostedDoc() {
+    throw new BadRequestException('Phiếu kho đã ghi sổ không được sửa hoặc xoá');
+  }
+
+  async deductForPaidOrder(
+    tx: Tx,
+    ctx: { tenantId: string; branchId: string; orderId: string; offline?: boolean },
+  ) {
+    if (this.failNextDeduction) {
+      this.failNextDeduction = false;
+      throw new BadRequestException('Giả lập lỗi ghi phiếu kho');
+    }
+    const existing = await tx.stockDoc.findFirst({
+      where: { tenantId: ctx.tenantId, refOrderId: ctx.orderId, docType: 'SALE_BOM' },
+    });
+    if (existing) return existing;
+
+    const order = await tx.order.findFirst({
+      where: { id: ctx.orderId, tenantId: ctx.tenantId },
+      include: { lines: { include: { options: true } } },
+    });
+    if (!order) throw new NotFoundException('Không tìm thấy đơn');
+    const tenant = await tx.tenant.findFirstOrThrow({ where: { id: ctx.tenantId } });
+    const wh = await this.defaultWarehouse(ctx.tenantId, ctx.branchId, tx);
+
+    const usage = new Map<string, { qty: number; costHint: number }>();
+    for (const line of order.lines) {
+      const item = await tx.menuItem.findFirst({
+        where: { id: line.menuItemId, tenantId: ctx.tenantId },
+      });
+      if (!item?.trackStock) continue;
+      await this.assertItemBomComplete(ctx.tenantId, line.menuItemId, tx);
+      const recipe = await this.activeRecipe(ctx.tenantId, line.menuItemId, line.variantId, null, tx);
+      if (!recipe) {
+        throw new BadRequestException(`Thiếu BOM cho món ${line.itemName} size ${line.variantName ?? ''}`);
+      }
+      const snapshot: unknown[] = [{ recipeId: recipe.id, version: recipe.version, kind: 'ITEM' }];
+      const wasteFactor = 1 + toNumber(recipe.wastePct) / 100;
+      let lineCost = 0;
+      const applyLines = async (lines: { ingredientId: string; qtyBase: Prisma.Decimal }[], mult: number) => {
+        for (const rl of lines) {
+          const qty = toNumber(rl.qtyBase) * wasteFactor * mult;
+          const prev = usage.get(rl.ingredientId) ?? { qty: 0, costHint: 0 };
+          usage.set(rl.ingredientId, { qty: prev.qty + qty, costHint: 0 });
+        }
+      };
+      await applyLines(recipe.lines, line.qty);
+      for (const opt of line.options) {
+        const option = await tx.option.findFirst({
+          where: { id: opt.optionId, tenantId: ctx.tenantId },
+          include: { optionGroup: true },
+        });
+        if (option?.optionGroup.name !== 'Topping') continue;
+        const topping = await this.activeRecipe(ctx.tenantId, null, null, opt.optionId, tx);
+        if (!topping) {
+          throw new BadRequestException(`Thiếu BOM topping ${opt.nameSnapshot}`);
+        }
+        snapshot.push({ recipeId: topping.id, version: topping.version, kind: 'TOPPING', optionId: opt.optionId });
+        await applyLines(topping.lines, line.qty);
+      }
+      await tx.orderLine.update({
+        where: { id: line.id },
+        data: { bomSnapshot: snapshot as Prisma.InputJsonValue },
+      });
+      void lineCost;
+    }
+
+    const ingredientIds = [...usage.keys()].sort();
+    for (const ingredientId of ingredientIds) {
+      const exists = await tx.stockBalance.findFirst({
+        where: { tenantId: ctx.tenantId, warehouseId: wh.id, ingredientId },
+      });
+      if (!exists) {
+        await tx.stockBalance.create({
+          data: {
+            tenantId: ctx.tenantId,
+            warehouseId: wh.id,
+            ingredientId,
+            qtyBase: 0,
+            avgCost: 0,
+          },
+        });
+      }
+    }
+    if (ingredientIds.length) {
+      await tx.$queryRaw`
+        SELECT id FROM stock_balances
+        WHERE tenant_id = ${ctx.tenantId} AND warehouse_id = ${wh.id}
+          AND ingredient_id IN (${Prisma.join(ingredientIds)})
+        ORDER BY ingredient_id
+        FOR UPDATE
+      `;
+    }
+
+    let needsReview = false;
+    const docLines = [];
+    for (const ingredientId of ingredientIds) {
+      const qty = usage.get(ingredientId)!.qty;
+      let bal = await tx.stockBalance.findFirst({
+        where: { tenantId: ctx.tenantId, warehouseId: wh.id, ingredientId },
+      });
+      if (!bal) {
+        bal = await tx.stockBalance.create({
+          data: {
+            tenantId: ctx.tenantId,
+            warehouseId: wh.id,
+            ingredientId,
+            qtyBase: 0,
+            avgCost: 0,
+          },
+        });
+      }
+      const nextQty = toNumber(bal.qtyBase) - qty;
+      if (nextQty < 0) {
+        if (!tenant.allowNegativeStock && !ctx.offline) {
+          throw new BadRequestException('Không đủ tồn kho để thanh toán');
+        }
+        needsReview = true;
+      }
+      docLines.push({
+        ingredientId,
+        qtyBase: qty,
+        unitCost: toNumber(bal.avgCost),
+        amount: qty * toNumber(bal.avgCost),
+      });
+    }
+
+    const doc = await this.postDoc(tx, {
+      tenantId: ctx.tenantId,
+      branchId: ctx.branchId,
+      warehouseId: wh.id,
+      docType: 'SALE_BOM',
+      postedBy: null,
+      refOrderId: ctx.orderId,
+      inbound: false,
+      lines: docLines,
+    });
+
+    for (const line of order.lines) {
+      const snap = (await tx.orderLine.findFirst({ where: { id: line.id } }))?.bomSnapshot as
+        | { recipeId: string }[]
+        | null;
+      let cost = 0;
+      if (snap) {
+        for (const s of snap) {
+          const recipe = await tx.recipe.findFirst({
+            where: { id: s.recipeId, tenantId: ctx.tenantId },
+            include: { lines: true },
+          });
+          if (!recipe) continue;
+          const wasteFactor = 1 + toNumber(recipe.wastePct) / 100;
+          for (const rl of recipe.lines) {
+            const bal = await tx.stockBalance.findFirst({
+              where: { tenantId: ctx.tenantId, warehouseId: wh.id, ingredientId: rl.ingredientId },
+            });
+            cost += toNumber(rl.qtyBase) * wasteFactor * line.qty * toNumber(bal?.avgCost ?? 0);
+          }
+        }
+      }
+      await tx.orderLine.update({
+        where: { id: line.id },
+        data: { costTotal: cost },
+      });
+    }
+
+    await tx.order.update({
+      where: { id: ctx.orderId },
+      data: { stockPosted: true, stockNeedsReview: needsReview },
+    });
+    const pendingOutbox = await tx.outboxEvent.findMany({
+      where: { tenantId: ctx.tenantId, eventType: 'OrderPaid' },
+    });
+    const hasOutbox = pendingOutbox.some(
+      (e) => (e.payloadJson as { orderId?: string } | null)?.orderId === ctx.orderId,
+    );
+    if (!hasOutbox) {
+      await tx.outboxEvent.create({
+        data: {
+          tenantId: ctx.tenantId,
+          eventType: 'OrderPaid',
+          payloadJson: { orderId: ctx.orderId, print: true },
+        },
+      });
+    }
+    return doc;
+  }
+
+  async reverseForVoid(
+    tx: Tx,
+    ctx: { tenantId: string; branchId: string; orderId: string; actorId: string },
+  ) {
+    const sale = await tx.stockDoc.findFirst({
+      where: { tenantId: ctx.tenantId, refOrderId: ctx.orderId, docType: 'SALE_BOM' },
+      include: { lines: true },
+    });
+    if (!sale) return null;
+    const already = await tx.stockDoc.findFirst({
+      where: {
+        tenantId: ctx.tenantId,
+        refOrderId: ctx.orderId,
+        docType: { in: ['RETURN', 'WASTE'] },
+      },
+    });
+    if (already) return already;
+
+    const order = await tx.order.findFirst({
+      where: { id: ctx.orderId, tenantId: ctx.tenantId },
+      include: { lines: true },
+    });
+    if (!order) return null;
+
+    const returnLines: { ingredientId: string; qtyBase: number; unitCost: number; amount: number }[] = [];
+    const wasteLines: { ingredientId: string; qtyBase: number; unitCost: number; amount: number }[] = [];
+
+    // Rebuild usage per line from snapshot to split return vs waste by prep status.
+    const saleByIng = new Map(sale.lines.map((l) => [l.ingredientId, l]));
+    const usageReturn = new Map<string, number>();
+    const usageWaste = new Map<string, number>();
+
+    for (const line of order.lines) {
+      const snap = (line.bomSnapshot as { recipeId: string }[] | null) ?? [];
+      const ratio = line.prepStatus === 'QUEUED' ? 1 : line.prepStatus === 'IN_PROGRESS' ? 0.5 : 0;
+      for (const s of snap) {
+        const recipe = await tx.recipe.findFirst({
+          where: { id: s.recipeId },
+          include: { lines: true },
+        });
+        if (!recipe) continue;
+        const wasteFactor = 1 + toNumber(recipe.wastePct) / 100;
+        for (const rl of recipe.lines) {
+          const qty = toNumber(rl.qtyBase) * wasteFactor * line.qty;
+          usageReturn.set(rl.ingredientId, (usageReturn.get(rl.ingredientId) ?? 0) + qty * ratio);
+          usageWaste.set(rl.ingredientId, (usageWaste.get(rl.ingredientId) ?? 0) + qty * (1 - ratio));
+        }
+      }
+    }
+
+    for (const [ingredientId, qty] of usageReturn) {
+      if (qty <= 0) continue;
+      const src = saleByIng.get(ingredientId);
+      returnLines.push({
+        ingredientId,
+        qtyBase: qty,
+        unitCost: toNumber(src?.unitCost ?? 0),
+        amount: qty * toNumber(src?.unitCost ?? 0),
+      });
+    }
+    for (const [ingredientId, qty] of usageWaste) {
+      if (qty <= 0) continue;
+      const src = saleByIng.get(ingredientId);
+      wasteLines.push({
+        ingredientId,
+        qtyBase: qty,
+        unitCost: toNumber(src?.unitCost ?? 0),
+        amount: qty * toNumber(src?.unitCost ?? 0),
+      });
+    }
+
+    let last = null;
+    if (returnLines.length) {
+      last = await this.postDoc(tx, {
+        tenantId: ctx.tenantId,
+        branchId: ctx.branchId,
+        warehouseId: sale.warehouseId,
+        docType: 'RETURN',
+        postedBy: ctx.actorId,
+        refOrderId: ctx.orderId,
+        refDocId: sale.id,
+        inbound: true,
+        lines: returnLines,
+      });
+    }
+    if (wasteLines.length) {
+      last = await this.postDoc(tx, {
+        tenantId: ctx.tenantId,
+        branchId: ctx.branchId,
+        warehouseId: sale.warehouseId,
+        docType: 'WASTE',
+        postedBy: ctx.actorId,
+        refOrderId: ctx.orderId,
+        refDocId: sale.id,
+        note: 'Phân loại hao hụt sau huỷ/hoàn, không trừ kho lần hai',
+        inbound: false,
+        applyQty: false,
+        lines: wasteLines,
+      });
+    }
+    return last;
+  }
+
+  async warningsForPos(tenantId: string, branchId: string) {
+    const wh = await this.prisma.warehouse.findFirst({
+      where: { tenantId, branchId, isDefault: true },
+    });
+    if (!wh) return [];
+    const bals = await this.prisma.stockBalance.findMany({
+      where: { tenantId, warehouseId: wh.id },
+      include: { ingredient: true },
+    });
+    return bals
+      .filter((b) => toNumber(b.qtyBase) < toNumber(b.ingredient.minQty) || toNumber(b.qtyBase) < 0)
+      .map((b) => ({
+        ingredientId: b.ingredientId,
+        name: b.ingredient.name,
+        qtyBase: toNumber(b.qtyBase),
+        minQty: toNumber(b.ingredient.minQty),
+      }));
+  }
+
+  private async postDoc(
+    tx: Tx,
+    input: {
+      tenantId: string;
+      branchId: string;
+      warehouseId: string;
+      docType: StockDocType;
+      postedBy: string | null;
+      supplierName?: string;
+      docNo?: string;
+      note?: string;
+      refOrderId?: string;
+      refDocId?: string;
+      inbound: boolean;
+      signed?: boolean;
+      applyQty?: boolean;
+      lines: {
+        ingredientId: string;
+        qtyBase: number;
+        unitCost: number;
+        amount: number;
+        lotNo?: string | null;
+        expiryDate?: Date | null;
+        inputQty?: number;
+        inputUnit?: string;
+      }[];
+    },
+  ) {
+    const doc = await tx.stockDoc.create({
+      data: {
+        tenantId: input.tenantId,
+        branchId: input.branchId,
+        warehouseId: input.warehouseId,
+        docNo: input.docNo || `${input.docType}-${randomUUID().slice(0, 8)}`,
+        docType: input.docType,
+        status: 'POSTED',
+        supplierName: input.supplierName,
+        note: input.note,
+        refOrderId: input.refOrderId,
+        refDocId: input.refDocId,
+        postedAt: new Date(),
+        postedBy: input.postedBy,
+        lines: {
+          create: input.lines.map((l) => ({
+            tenantId: input.tenantId,
+            ingredientId: l.ingredientId,
+            qtyBase: l.qtyBase,
+            unitCost: l.unitCost,
+            amount: l.amount,
+            lotNo: l.lotNo,
+            expiryDate: l.expiryDate ?? undefined,
+            inputQty: l.inputQty,
+            inputUnit: l.inputUnit,
+          })),
+        },
+      },
+      include: { lines: true },
+    });
+
+    const applyQty = input.applyQty !== false;
+    const ids = [...new Set(input.lines.map((l) => l.ingredientId))].sort();
+    for (const ingredientId of ids) {
+      const exists = await tx.stockBalance.findFirst({
+        where: { tenantId: input.tenantId, warehouseId: input.warehouseId, ingredientId },
+      });
+      if (!exists) {
+        await tx.stockBalance.create({
+          data: {
+            tenantId: input.tenantId,
+            warehouseId: input.warehouseId,
+            ingredientId,
+            qtyBase: 0,
+            avgCost: 0,
+          },
+        });
+      }
+    }
+    if (ids.length) {
+      await tx.$queryRaw`
+        SELECT id FROM stock_balances
+        WHERE tenant_id = ${input.tenantId} AND warehouse_id = ${input.warehouseId}
+          AND ingredient_id IN (${Prisma.join(ids)})
+        ORDER BY ingredient_id
+        FOR UPDATE
+      `;
+    }
+    for (const ingredientId of ids) {
+      const line = input.lines.find((l) => l.ingredientId === ingredientId)!;
+      let bal = await tx.stockBalance.findFirst({
+        where: { tenantId: input.tenantId, warehouseId: input.warehouseId, ingredientId },
+      });
+      if (!bal) {
+        throw new BadRequestException('Không khoá được tồn kho');
+      }
+      const change = !applyQty
+        ? 0
+        : input.signed
+          ? line.qtyBase
+          : input.inbound
+            ? Math.abs(line.qtyBase)
+            : -Math.abs(line.qtyBase);
+      const prevQty = toNumber(bal.qtyBase);
+      const nextQty = prevQty + change;
+      let avg = toNumber(bal.avgCost);
+      if (input.inbound && change > 0 && input.docType === 'RECEIPT') {
+        if (prevQty <= 0) avg = line.unitCost;
+        else avg = (prevQty * avg + change * line.unitCost) / nextQty;
+      }
+      await tx.stockBalance.update({
+        where: { id: bal.id },
+        data: { qtyBase: nextQty, avgCost: avg },
+      });
+      await tx.stockLedger.create({
+        data: {
+          tenantId: input.tenantId,
+          warehouseId: input.warehouseId,
+          ingredientId,
+          stockDocId: doc.id,
+          qtyChange: change,
+          qtyAfter: nextQty,
+          unitCost: input.docType === 'RECEIPT' ? line.unitCost : avg,
+        },
+      });
+    }
+    return doc;
+  }
+}

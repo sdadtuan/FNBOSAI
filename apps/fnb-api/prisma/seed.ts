@@ -468,6 +468,190 @@ async function seedOneTenant(opts: {
     opts.kind,
     branches.map((b) => b.id),
   );
+  await seedInventory(tenant.id, branches, opts.kind);
+}
+
+async function upsertIngredient(
+  tenantId: string,
+  sku: string,
+  name: string,
+  baseUnit: 'ML' | 'G' | 'PIECE',
+  minQty: number,
+) {
+  return prisma.ingredient.upsert({
+    where: { tenantId_sku: { tenantId, sku } },
+    update: { name, minQty, isActive: true },
+    create: { tenantId, sku, name, baseUnit, minQty, groupName: 'NVL' },
+  });
+}
+
+async function seedInventory(
+  tenantId: string,
+  branches: { id: string; code: string }[],
+  kind: 'cafe' | 'tea',
+) {
+  const coffee = await upsertIngredient(tenantId, 'CF-BOT', 'Cà phê bột', 'G', 500);
+  const tea = await upsertIngredient(tenantId, 'TRA-DEN', 'Trà đen', 'ML', 2000);
+  const milk = await upsertIngredient(tenantId, 'SUA-TUOI', 'Sữa tươi', 'ML', 2000);
+  const sugar = await upsertIngredient(tenantId, 'DUONG', 'Đường nước', 'ML', 1000);
+  const pearl = await upsertIngredient(tenantId, 'TC-DEN', 'Trân châu đen', 'G', 500);
+  const pearlWhite = await upsertIngredient(tenantId, 'TC-TRANG', 'Trân châu trắng', 'G', 500);
+  const pudding = await upsertIngredient(tenantId, 'PUDDING', 'Pudding trứng', 'G', 300);
+  const jelly = await upsertIngredient(tenantId, 'THACH-CF', 'Thạch cà phê', 'G', 300);
+  const cheese = await upsertIngredient(tenantId, 'KEM-CHEESE', 'Kem cheese', 'G', 300);
+  const cup = await upsertIngredient(tenantId, 'LY-M', 'Ly dùng một lần', 'PIECE', 50);
+
+  const convertible = [coffee, tea, milk, sugar, pearl, pearlWhite, pudding, jelly, cheese];
+  for (const ing of convertible) {
+    const units = [
+      { name: 'Hộp', factorToBase: ing.baseUnit === 'PIECE' ? 24 : 1000 },
+      { name: 'Bịch', factorToBase: ing.baseUnit === 'PIECE' ? 50 : 1000 },
+      { name: 'Chai', factorToBase: ing.baseUnit === 'ML' ? 1000 : 500 },
+      { name: 'Thùng', factorToBase: ing.baseUnit === 'G' ? 10000 : ing.baseUnit === 'ML' ? 12000 : 200 },
+    ];
+    for (const unit of units) {
+      await prisma.ingredientUnit.upsert({
+        where: { tenantId_ingredientId_name: { tenantId, ingredientId: ing.id, name: unit.name } },
+        update: { factorToBase: unit.factorToBase },
+        create: { tenantId, ingredientId: ing.id, name: unit.name, factorToBase: unit.factorToBase },
+      });
+    }
+  }
+
+  const items = await prisma.menuItem.findMany({
+    where: { tenantId },
+    include: { variants: true },
+  });
+  const toppingMap: Record<string, { id: string; qty: number }> = {
+    'Trân châu đen': { id: pearl.id, qty: 30 },
+    'Trân châu trắng': { id: pearlWhite.id, qty: 30 },
+    'Pudding trứng': { id: pudding.id, qty: 40 },
+    'Thạch cà phê': { id: jelly.id, qty: 35 },
+    'Kem cheese': { id: cheese.id, qty: 25 },
+  };
+  const toppings = await prisma.option.findMany({
+    where: { tenantId, optionGroup: { name: 'Topping' } },
+  });
+
+  for (const item of items) {
+    for (const variant of item.variants) {
+      const existing = await prisma.recipe.findFirst({
+        where: { tenantId, menuItemId: item.id, variantId: variant.id, isActive: true },
+      });
+      if (existing) continue;
+      const sizeMul = variant.name === 'S' ? 0.8 : variant.name === 'L' ? 1.2 : 1;
+      const lines =
+        kind === 'cafe'
+          ? [
+              { ingredientId: coffee.id, qtyBase: 18 * sizeMul },
+              { ingredientId: milk.id, qtyBase: item.sku === 'CF-DEN' ? 0 : 80 * sizeMul },
+              { ingredientId: sugar.id, qtyBase: 20 * sizeMul },
+              { ingredientId: cup.id, qtyBase: 1 },
+            ].filter((l) => l.qtyBase > 0)
+          : [
+              { ingredientId: tea.id, qtyBase: 150 * sizeMul },
+              { ingredientId: milk.id, qtyBase: 50 * sizeMul },
+              { ingredientId: sugar.id, qtyBase: 30 * sizeMul },
+              { ingredientId: cup.id, qtyBase: 1 },
+            ];
+      await prisma.recipe.create({
+        data: {
+          tenantId,
+          menuItemId: item.id,
+          variantId: variant.id,
+          version: 1,
+          wastePct: 0,
+          lines: { create: lines.map((l) => ({ tenantId, ...l })) },
+        },
+      });
+    }
+  }
+
+  for (const topping of toppings) {
+    const mapped = toppingMap[topping.name];
+    if (!mapped) continue;
+    const existingTop = await prisma.recipe.findFirst({
+      where: { tenantId, optionId: topping.id, isActive: true },
+    });
+    if (!existingTop) {
+      await prisma.recipe.create({
+        data: {
+          tenantId,
+          optionId: topping.id,
+          version: 1,
+          lines: { create: [{ tenantId, ingredientId: mapped.id, qtyBase: mapped.qty }] },
+        },
+      });
+    }
+  }
+
+  for (const branch of branches) {
+    const warehouse = await prisma.warehouse.upsert({
+      where: { tenantId_branchId_name: { tenantId, branchId: branch.id, name: `Kho ${branch.code}` } },
+      update: { isDefault: true },
+      create: { tenantId, branchId: branch.id, name: `Kho ${branch.code}`, isDefault: true },
+    });
+    const opening = [
+      { ing: coffee, qty: 20000, cost: 0.25 },
+      { ing: tea, qty: 50000, cost: 0.02 },
+      { ing: milk, qty: 50000, cost: 0.03 },
+      { ing: sugar, qty: 30000, cost: 0.015 },
+      { ing: pearl, qty: 20000, cost: 0.04 },
+      { ing: pearlWhite, qty: 15000, cost: 0.04 },
+      { ing: pudding, qty: 10000, cost: 0.06 },
+      { ing: jelly, qty: 10000, cost: 0.05 },
+      { ing: cheese, qty: 10000, cost: 0.08 },
+      { ing: cup, qty: 2000, cost: 800 },
+    ];
+    for (const row of opening) {
+      await prisma.stockBalance.upsert({
+        where: { warehouseId_ingredientId: { warehouseId: warehouse.id, ingredientId: row.ing.id } },
+        update: {},
+        create: {
+          tenantId,
+          warehouseId: warehouse.id,
+          ingredientId: row.ing.id,
+          qtyBase: row.qty,
+          avgCost: row.cost,
+        },
+      });
+      await prisma.stockThreshold.upsert({
+        where: { warehouseId_ingredientId: { warehouseId: warehouse.id, ingredientId: row.ing.id } },
+        update: { minQty: row.ing.minQty },
+        create: {
+          tenantId,
+          warehouseId: warehouse.id,
+          ingredientId: row.ing.id,
+          minQty: row.ing.minQty,
+        },
+      });
+    }
+    const docNo = `OPEN-${branch.code}`;
+    const existingDoc = await prisma.stockDoc.findFirst({ where: { tenantId, docNo } });
+    if (!existingDoc) {
+      await prisma.stockDoc.create({
+        data: {
+          tenantId,
+          branchId: branch.id,
+          warehouseId: warehouse.id,
+          docNo,
+          docType: 'RECEIPT',
+          status: 'POSTED',
+          supplierName: 'Tồn đầu kỳ seed',
+          postedAt: new Date(),
+          lines: {
+            create: opening.map((row) => ({
+              tenantId,
+              ingredientId: row.ing.id,
+              qtyBase: row.qty,
+              unitCost: row.cost,
+              amount: row.qty * row.cost,
+            })),
+          },
+        },
+      });
+    }
+  }
 }
 
 async function main() {

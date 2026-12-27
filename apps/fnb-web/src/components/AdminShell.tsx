@@ -11,6 +11,7 @@ const NAV = [
   { href: '/admin/menu', label: 'Thực đơn', c1: '#FF6B4A', c2: '#FFB800' },
   { href: '/admin/options', label: 'Tuỳ chọn', c1: '#FF3D7F', c2: '#FF6B4A' },
   { href: '/admin/printers', label: 'Máy in', c1: '#2563EB', c2: '#06B6D4' },
+  { href: '/admin/inventory', label: 'Kho', c1: '#16A34A', c2: '#84CC16' },
 ];
 
 export function AdminShell({ children, title }: { children: React.ReactNode; title: string }) {

@@ -17,9 +17,10 @@ import { ShiftsController } from './shifts/shifts.controller';
 import { PrintService } from './print/print.service';
 import { PrintBridgeController, PrintJobsController } from './print/print.controller';
 import { DevicesController } from './devices/devices.controller';
-import { NoopPaymentPaidHook, PAYMENT_PAID_HOOK } from './payments/payment-hook';
+import { InventoryModule } from '../inventory/inventory.module';
 
 @Module({
+  imports: [InventoryModule],
   controllers: [
     CategoriesController,
     MenuItemsController,
@@ -40,7 +41,6 @@ import { NoopPaymentPaidHook, PAYMENT_PAID_HOOK } from './payments/payment-hook'
     OrdersService,
     ShiftsService,
     PrintService,
-    { provide: PAYMENT_PAID_HOOK, useClass: NoopPaymentPaidHook },
   ],
 })
 export class PosModule {}

@@ -7,6 +7,7 @@ export type PaymentPaidContext = {
   branchId: string;
   orderId: string;
   shiftId: string;
+  offline?: boolean;
 };
 
 export interface PaymentPaidHook {

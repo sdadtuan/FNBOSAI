@@ -125,4 +125,14 @@ export class OrdersController {
   voidOrder(@CurrentUser() user: AuthUser, @Param('id') id: string, @Body() dto: VoidOrderDto) {
     return this.orders.voidOrRefund(user, id, dto);
   }
+
+  @Post(':id/lines/:lineId/prep')
+  setPrep(
+    @CurrentUser() user: AuthUser,
+    @Param('id') id: string,
+    @Param('lineId') lineId: string,
+    @Body() body: { prepStatus: 'QUEUED' | 'IN_PROGRESS' | 'DONE' },
+  ) {
+    return this.orders.setPrep(user, id, lineId, body.prepStatus);
+  }
 }

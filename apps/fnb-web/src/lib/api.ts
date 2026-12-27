@@ -40,13 +40,27 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
     ...(init.headers as Record<string, string> | undefined),
   };
   if (token) headers.Authorization = `Bearer ${token}`;
-  const res = await fetch(`${API}/api${path}`, { ...init, headers });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    const message = Array.isArray(data.message) ? data.message.join(', ') : data.message;
-    throw new Error(message || 'Có lỗi xảy ra');
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const res = await fetch(`${API}/api${path}`, { ...init, headers });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const message = Array.isArray(data.message) ? data.message.join(', ') : data.message;
+        throw new Error(message || 'Có lỗi xảy ra');
+      }
+      return data as T;
+    } catch (err) {
+      lastError = err;
+      const network = err instanceof TypeError || (err instanceof Error && /failed to fetch/i.test(err.message));
+      if (!network || attempt === 3) break;
+      await new Promise((r) => setTimeout(r, 200 * attempt));
+    }
   }
-  return data as T;
+  if (lastError instanceof Error && /failed to fetch/i.test(lastError.message)) {
+    throw new Error('Mất kết nối API. Kiểm tra fnb-api cổng 4100 và web cổng 3201 rồi thử lại.');
+  }
+  throw lastError instanceof Error ? lastError : new Error('Có lỗi xảy ra');
 }
 
 export function vnd(n: number) {

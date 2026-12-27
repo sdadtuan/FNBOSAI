@@ -1,6 +1,6 @@
-# FNBOSAI — Đợt 1 / Bước 2
+# FNBOSAI — Đợt 1 / Bước 3
 
-Nền tảng POS & quản trị chuỗi F&B Multi-Tenant SaaS. Bước này gồm nền tảng tenant, thực đơn Cafe/Trà sữa, POS trả trước, thanh toán, ca/quỹ và in bill/tem ly.
+Nền tảng POS & quản trị chuỗi F&B Multi-Tenant SaaS. Bước này gồm POS, thanh toán, ca/quỹ, in ấn và kho/BOM trừ tự động khi thanh toán.
 
 ## Cổng & cơ sở dữ liệu (độc lập)
 
@@ -30,16 +30,39 @@ npm install
 npm run prisma:migrate --workspace=fnb-api
 npm run prisma:seed --workspace=fnb-api
 
-# 5. Chạy API + Web
+# 5. Chạy API + Web (2 terminal riêng)
 npm run start:dev --workspace=fnb-api
 npm run dev --workspace=fnb-web
 ```
+
+Trình duyệt chỉ gọi `/api` cùng origin cổng **3201**; Next rewrite sang API `127.0.0.1:4100`. Không gọi thẳng `localhost:4100` từ trang web.
+
+### Chạy lại web local ổn định
+
+1. Chỉ dừng tiến trình FNBOSAI trên cổng **3201** / **4100** / **4110**. Không dừng cổng 3200.
+2. Không chạy `npm run build --workspace=fnb-web` khi `next dev` đang chạy — hai lệnh dùng chung thư mục `.next` sẽ làm cache lệch (`Cannot find module './xxx.js'`, trang 500, trình duyệt báo Failed to fetch).
+3. Nếu web lỗi sau build hoặc cache hỏng:
+   ```bash
+   # dừng đúng process đang giữ 3201, rồi:
+   rm -rf apps/fnb-web/.next
+   npm run dev --workspace=fnb-web
+   ```
+4. Nếu vừa sửa rewrite/`next.config.ts`, phải restart `fnb-web`.
+5. Kiểm tra: `curl http://localhost:3201/api/health` và mở http://localhost:3201/pos
+6. Không gọi API vòng lặp từ POS: phiên đăng nhập được giữ ổn định trong state, tránh `getUser()` tạo object mới mỗi lần render làm effect tải menu/cảnh báo kho chạy liên tục và trình duyệt báo `Failed to fetch` khi tìm bill.
 
 - Web Admin: http://localhost:3201/login  
 - POS PIN: http://localhost:3201/pos/pin  
 - POS bán hàng: http://localhost:3201/pos  
 - API health: http://localhost:4100/api/health  
 - Print Bridge simulator: http://localhost:4110/health
+- Kho & BOM: http://localhost:3201/admin/inventory
+
+## Bill đã thanh toán trước Bước 3
+
+Các bill PAID trước khi bật trừ kho BOM **không** bị trừ kho ngược. Tồn kho bắt đầu từ phiếu nhập seed / nhập kho thực tế sau Bước 3. Nếu cần khớp sổ với doanh thu cũ, quản lý lập phiếu kiểm kê hoặc phiếu điều chỉnh thủ công; không chạy job tự động trừ BOM cho bill cũ.
+
+Khi huỷ/hoàn bill cũ không có phiếu `SALE_BOM`, hệ thống chỉ đổi trạng thái bill, không hoàn kho.
 
 ## Tài khoản seed (dev)
 
