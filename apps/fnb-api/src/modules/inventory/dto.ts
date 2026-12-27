@@ -84,6 +84,10 @@ export class WasteDto {
   @IsString()
   reason!: string;
 
+  @IsOptional()
+  @IsString()
+  occurredAt?: string;
+
   @IsArray()
   @ArrayMinSize(1)
   @ValidateNested({ each: true })
@@ -105,11 +109,85 @@ export class CountDto {
   @IsUUID()
   branchId!: string;
 
+  @IsOptional()
+  @IsString()
+  occurredAt?: string;
+
   @IsArray()
   @ArrayMinSize(1)
   @ValidateNested({ each: true })
   @Type(() => CountLineDto)
   lines!: CountLineDto[];
+}
+
+export class TransferLineDto {
+  @IsUUID()
+  ingredientId!: string;
+
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0.001)
+  qtyBase!: number;
+}
+
+export class TransferDto {
+  @IsUUID()
+  fromBranchId!: string;
+
+  @IsUUID()
+  toBranchId!: string;
+
+  @IsArray()
+  @ArrayMinSize(1)
+  @ValidateNested({ each: true })
+  @Type(() => TransferLineDto)
+  lines!: TransferLineDto[];
+}
+
+export class ReceiveTransferDto {
+  @IsArray()
+  @ArrayMinSize(1)
+  @ValidateNested({ each: true })
+  @Type(() => TransferLineDto)
+  lines!: TransferLineDto[];
+}
+
+export class PurchaseOrderLineDto {
+  @IsUUID()
+  ingredientId!: string;
+
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0.001)
+  qty!: number;
+
+  @IsString()
+  unitName!: string;
+
+  @Type(() => Number)
+  @IsNumber()
+  @Min(0)
+  unitCost!: number;
+}
+
+export class PurchaseOrderDto {
+  @IsUUID()
+  branchId!: string;
+
+  @IsUUID()
+  supplierId!: string;
+
+  @IsArray()
+  @ArrayMinSize(1)
+  @ValidateNested({ each: true })
+  @Type(() => PurchaseOrderLineDto)
+  lines!: PurchaseOrderLineDto[];
+}
+
+export class ReceivePurchaseOrderDto {
+  @IsOptional()
+  @IsBoolean()
+  unpaid?: boolean;
 }
 
 export class RecipeLineDto {

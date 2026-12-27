@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api, clearSession, getUser, SessionUser, vnd } from '@/lib/api';
+import { api, clearSession, getToken, getUser, SessionUser, vnd } from '@/lib/api';
 import {
   cacheMenu,
   enqueueBill,
@@ -53,10 +53,12 @@ type Shift = { id: string; status: string; openingCash: number };
 type Order = {
   id: string;
   orderNo: string;
+  clientOrderId?: string;
   status: string;
   grandTotal: number;
   orderType: string;
   lines: {
+    id: string;
     itemName: string;
     variantName: string;
     qty: number;
@@ -100,6 +102,8 @@ export default function PosPage() {
   const [paying, setPaying] = useState(false);
   const syncing = useRef(false);
   const [cartKey, setCartKey] = useState(() => crypto.randomUUID());
+  const [activeOrderId, setActiveOrderId] = useState<string | null>(null);
+  const recalledOrderId = activeOrderId;
   const [stockWarn, setStockWarn] = useState<{ name: string; qtyBase: number; minQty: number }[]>([]);
   const deviceId = typeof window !== 'undefined' ? getDeviceId() : 'ssr';
 
@@ -273,7 +277,10 @@ export default function PosPage() {
       try {
         await fetch('/print-bridge/print', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            ...(getToken() ? { Authorization: `Bearer ${getToken()}` } : {}),
+          },
           body: JSON.stringify({
             id: bill.idempotencyKey,
             jobType: 'RECEIPT',
@@ -297,25 +304,40 @@ export default function PosPage() {
       setPaying(false);
       return;
     }
-    const order = await api<Order>('/pos/orders', {
-      method: 'POST',
-      body: JSON.stringify({
-        branchId,
-        orderType,
-        clientOrderId,
-        idempotencyKey,
-        lines: lines.map(({ name: _n, unitPrice: _p, ...rest }) => rest),
-      }),
-    });
+    const apiLines = lines.map(({ name: _n, unitPrice: _p, ...rest }) => rest);
+    let orderId = activeOrderId;
+    if (orderId) {
+      const current = await api<Order>(`/pos/orders/${orderId}`);
+      for (const existing of current.lines) {
+        await api(`/pos/orders/${orderId}/lines/${existing.id}`, { method: 'DELETE' });
+      }
+      for (const line of apiLines) {
+        await api(`/pos/orders/${orderId}/lines`, { method: 'POST', body: JSON.stringify(line) });
+      }
+    } else {
+      const order = await api<Order>('/pos/orders', {
+        method: 'POST',
+        body: JSON.stringify({
+          branchId,
+          orderType,
+          clientOrderId,
+          idempotencyKey,
+          lines: apiLines,
+        }),
+      });
+      orderId = order.id;
+    }
+    const fresh = await api<Order>(`/pos/orders/${orderId}`);
     const payments = [];
     if (qrAmount > 0) payments.push({ method: 'BANK_QR', amount: qrAmount, referenceNo: 'MANUAL' });
-    const cashPart = grand - qrAmount;
+    const cashPart = Number(fresh.grandTotal) - qrAmount;
     if (cashPart > 0) payments.push({ method: 'CASH', amount: cashPart, tendered: cashTendered || cashPart });
-    const paid = await api<Order>(`/pos/orders/${order.id}/pay`, {
+    const paid = await api<Order>(`/pos/orders/${orderId}/pay`, {
       method: 'POST',
-      body: JSON.stringify({ idempotencyKey: `${idempotencyKey}:pay`, payments, clientGrandTotal: grand }),
+      body: JSON.stringify({ idempotencyKey: `${idempotencyKey}:pay`, payments, clientGrandTotal: Number(fresh.grandTotal) }),
     });
     await persistCart([]);
+    setActiveOrderId(null);
     setCartKey(crypto.randomUUID());
     setPayOpen(false);
     setPaying(false);
@@ -324,24 +346,46 @@ export default function PosPage() {
 
   async function holdCart() {
     if (!cart.length) return;
-    const order = await api<Order>('/pos/orders', {
-      method: 'POST',
-      body: JSON.stringify({
-        branchId,
-        orderType,
-        clientOrderId: crypto.randomUUID(),
-        idempotencyKey: crypto.randomUUID(),
-        lines: cart.map((l) => ({
-          menuItemId: l.menuItemId,
-          variantId: l.variantId,
-          optionIds: l.optionIds,
-          qty: l.qty,
-        })),
-      }),
-    });
-    await api(`/pos/orders/${order.id}/hold`, { method: 'POST' });
+    let orderId = activeOrderId;
+    if (orderId) {
+      const current = await api<Order>(`/pos/orders/${orderId}`);
+      for (const existing of current.lines) {
+        await api(`/pos/orders/${orderId}/lines/${existing.id}`, { method: 'DELETE' });
+      }
+      for (const line of cart) {
+        await api(`/pos/orders/${orderId}/lines`, {
+          method: 'POST',
+          body: JSON.stringify({
+            menuItemId: line.menuItemId,
+            variantId: line.variantId,
+            optionIds: line.optionIds,
+            qty: line.qty,
+          }),
+        });
+      }
+    } else {
+      const order = await api<Order>('/pos/orders', {
+        method: 'POST',
+        body: JSON.stringify({
+          branchId,
+          orderType,
+          clientOrderId: crypto.randomUUID(),
+          idempotencyKey: crypto.randomUUID(),
+          lines: cart.map((l) => ({
+            menuItemId: l.menuItemId,
+            variantId: l.variantId,
+            optionIds: l.optionIds,
+            qty: l.qty,
+          })),
+        }),
+      });
+      orderId = order.id;
+    }
+    const heldOrder = await api<Order>(`/pos/orders/${orderId}/hold`, { method: 'POST' });
     await persistCart([]);
-    setMsg(`Đã treo ${order.orderNo}`);
+    setActiveOrderId(null);
+    setCartKey(crypto.randomUUID());
+    setMsg(`Đã treo ${heldOrder.orderNo}`);
   }
 
   async function loadHeld() {
@@ -363,7 +407,8 @@ export default function PosPage() {
       unitPrice: Number(line.unitPrice),
     }));
     await persistCart(next);
-    setCartKey(crypto.randomUUID());
+    setActiveOrderId(order.id);
+    setCartKey(order.clientOrderId || crypto.randomUUID());
     setMsg('Đã gọi lại đơn treo');
     await loadHeld();
   }

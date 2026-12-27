@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   ForbiddenException,
   Injectable,
   UnauthorizedException,
@@ -145,12 +146,14 @@ export class AuthService {
       branchIds: string[];
       pinLockedUntil: Date | null;
     }> = [];
+    let branches: Array<{ id: string; code: string; name: string }> = [];
     if (deviceId && deviceToken) {
       const hash = createHash('sha256').update(deviceToken).digest('hex');
       const device = await this.prisma.device.findFirst({
         where: { id: deviceId, tenantId: tenant.id, type: 'POS', isActive: true, tokenHash: hash },
       });
       if (device) {
+        branches = tenant.branches.filter((b) => b.id === device.branchId);
         const rows = await this.prisma.employee.findMany({
           where: { tenantId: tenant.id, isActive: true, pinHash: { not: null } },
           select: {
@@ -173,15 +176,15 @@ export class AuthService {
     }
     return {
       tenant: { code: tenant.code, name: tenant.name },
-      branches: tenant.branches,
+      branches,
       employees,
     };
   }
 
   async pinLogin(dto: PinLoginDto, ip?: string) {
-    await this.assertRate(`ip:${ip || 'unknown'}:pin`);
-    await this.assertRate(`branch:${dto.branchId}:pin`);
-    await this.assertRate(`device:${dto.deviceId}:pin`);
+    await this.assertNotLocked(`ip:${ip || 'unknown'}:pin`);
+    await this.assertNotLocked(`branch:${dto.branchId}:pin`);
+    await this.assertNotLocked(`device:${dto.deviceId}:pin`);
     const tenant = await this.prisma.tenant.findUnique({ where: { code: dto.tenantCode } });
     if (!tenant || tenant.status !== 'ACTIVE') {
       throw new UnauthorizedException('Mã thương hiệu không hợp lệ');
@@ -226,6 +229,9 @@ export class AuthService {
 
     const pinOk = matched.pinHash ? await bcrypt.compare(dto.pin, matched.pinHash) : false;
     if (!pinOk) {
+      await this.bumpRate(`ip:${ip || 'unknown'}:pin`);
+      await this.bumpRate(`branch:${dto.branchId}:pin`);
+      await this.bumpRate(`device:${dto.deviceId}:pin`);
       await this.registerPinFailure(matched, branch.id, ip);
       throw new UnauthorizedException('PIN không đúng');
     }
@@ -350,11 +356,68 @@ export class AuthService {
     `;
   }
 
-  private async assertRate(scope: string) {
+  async assertPrintAuthorized(input: {
+    authorization?: string;
+    deviceId?: string;
+    deviceToken?: string;
+    branchId?: string;
+    payloadBytes: number;
+    ip?: string;
+  }) {
+    if (input.payloadBytes > 32_000) {
+      throw new BadRequestException('Lệnh in vượt quá kích thước cho phép');
+    }
+    await this.assertNotLocked(`print:${input.ip || 'unknown'}`);
+    await this.bumpRate(`print:${input.ip || 'unknown'}`);
+    if (input.authorization?.startsWith('Bearer ')) {
+      const token = input.authorization.slice(7);
+      try {
+        const payload = this.jwt.verify(token) as AuthUser & { tokenVersion?: number };
+        const employee = await this.prisma.employee.findFirst({
+          where: { id: payload.sub, tenantId: payload.tenantId, isActive: true },
+          include: { employeeBranches: true },
+        });
+        if (!employee || employee.tokenVersion !== (payload.tokenVersion ?? 0)) {
+          throw new UnauthorizedException('Phiên đăng nhập không hợp lệ');
+        }
+        if (input.branchId) assertBranchAccess(
+          {
+            sub: employee.id,
+            tenantId: employee.tenantId,
+            roleCode: employee.roleCode,
+            branchIds: employee.employeeBranches.map((b) => b.branchId),
+          },
+          input.branchId,
+        );
+        return { ok: true, tenantId: employee.tenantId, branchId: input.branchId ?? employee.employeeBranches[0]?.branchId };
+      } catch (err) {
+        if (err instanceof ForbiddenException) throw err;
+        throw new UnauthorizedException('Cần đăng nhập nhân viên hoặc thiết bị hợp lệ để in');
+      }
+    }
+    if (input.deviceId && input.deviceToken) {
+      const hash = createHash('sha256').update(input.deviceToken).digest('hex');
+      const device = await this.prisma.device.findFirst({
+        where: { id: input.deviceId, type: 'POS', isActive: true, tokenHash: hash },
+      });
+      if (!device) throw new UnauthorizedException('Thiết bị in không hợp lệ');
+      if (input.branchId && input.branchId !== device.branchId) {
+        throw new ForbiddenException('Thiết bị không thuộc chi nhánh này');
+      }
+      return { ok: true, tenantId: device.tenantId, branchId: device.branchId };
+    }
+    throw new UnauthorizedException('Cần đăng nhập nhân viên hoặc thiết bị hợp lệ để in');
+  }
+
+  private async assertNotLocked(scope: string) {
     const row = await this.prisma.authRateLimit.findUnique({ where: { scope } });
     if (row?.lockedUntil && row.lockedUntil > new Date()) {
       throw new ForbiddenException('Quá nhiều lần thử. Vui lòng đợi rồi thử lại.');
     }
+  }
+
+  private async assertRate(scope: string) {
+    await this.assertNotLocked(scope);
     await this.bumpRate(scope);
   }
 

@@ -360,21 +360,15 @@ describe('Phase 1 pilot review follow-up', () => {
 
     const registered = await request(app.getHttpServer())
       .get('/api/auth/pin-context')
-      .query({
-        tenantCode: 'CAFE_ALPHA',
-        deviceId: device.deviceId,
-        deviceToken: device.deviceToken,
-      });
+      .query({ tenantCode: 'CAFE_ALPHA' })
+      .set({ 'X-Device-Id': device.deviceId, 'X-Device-Token': device.deviceToken });
     expect(registered.status).toBe(200);
     expect(registered.body.employees.length).toBeGreaterThan(0);
 
     const forged = await request(app.getHttpServer())
       .get('/api/auth/pin-context')
-      .query({
-        tenantCode: 'CAFE_ALPHA',
-        deviceId: device.deviceId,
-        deviceToken: 'forged-device-token-value',
-      });
+      .query({ tenantCode: 'CAFE_ALPHA' })
+      .set({ 'X-Device-Id': device.deviceId, 'X-Device-Token': 'forged-device-token-value' });
     expect(forged.body.employees ?? []).toHaveLength(0);
   });
 });

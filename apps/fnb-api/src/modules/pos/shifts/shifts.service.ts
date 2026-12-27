@@ -141,60 +141,62 @@ export class ShiftsService {
     managerPin?: string,
   ) {
     const shift = await this.getOwned(user, shiftId);
-    await this.prisma.$queryRaw`SELECT id FROM shifts WHERE id = ${shiftId} AND tenant_id = ${user.tenantId} FOR UPDATE`;
-    const locked = await this.prisma.shift.findFirstOrThrow({ where: { id: shiftId, tenantId: user.tenantId } });
-    if (locked.status === 'CLOSED' || shift.status === 'CLOSED') {
-      throw new BadRequestException('Ca đã đóng và bị khoá');
-    }
-    const openOrders = await this.prisma.order.count({
-      where: {
-        tenantId: user.tenantId,
-        shiftId,
-        status: { in: ['OPEN', 'HELD'] },
-      },
-    });
-    if (openOrders > 0) {
-      throw new BadRequestException('Không đóng ca khi còn bill mở hoặc đơn treo');
-    }
-    if (pendingOfflineCount > 0) {
-      throw new BadRequestException('Không đóng ca khi còn bill offline chưa đồng bộ');
-    }
-    const counted = counts.reduce((s, c) => s + c.denomination * c.quantity, 0);
-    const expected = await this.expectedCash(user.tenantId, shiftId);
-    const difference = counted - expected;
-    const over = Math.abs(difference) > SHIFT_DIFF_THRESHOLD;
-    let approvedById: string | null = null;
-    if (over) {
-      if (!managerPin) {
-        throw new ForbiddenException('Chênh lệch vượt ngưỡng, cần quản lý duyệt');
+    const closed = await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM shifts WHERE id = ${shiftId} AND tenant_id = ${user.tenantId} FOR UPDATE`;
+      const locked = await tx.shift.findFirstOrThrow({ where: { id: shiftId, tenantId: user.tenantId } });
+      if (locked.status === 'CLOSED' || shift.status === 'CLOSED') {
+        throw new BadRequestException('Ca đã đóng và bị khoá');
       }
-      const manager = await this.verifyManagerPin(user.tenantId, shift.branchId, managerPin);
-      approvedById = manager.id;
-    }
-    await this.prisma.cashCount.deleteMany({
-      where: { tenantId: user.tenantId, shiftId },
-    });
-    if (counts.length) {
-      await this.prisma.cashCount.createMany({
-        data: counts.map((c) => ({
+      const openOrders = await tx.order.count({
+        where: {
           tenantId: user.tenantId,
           shiftId,
-          denomination: c.denomination,
-          quantity: c.quantity,
-        })),
+          status: { in: ['OPEN', 'HELD'] },
+        },
       });
-    }
-    const closed = await this.prisma.shift.update({
-      where: { id: shiftId },
-      data: {
-        status: 'CLOSED',
-        closedById: user.sub,
-        closedAt: new Date(),
-        expectedCash: toDecimal(expected),
-        countedCash: toDecimal(counted),
-        difference: toDecimal(difference),
-        approvedById,
-      },
+      if (openOrders > 0) {
+        throw new BadRequestException('Không đóng ca khi còn bill mở hoặc đơn treo');
+      }
+      if (pendingOfflineCount > 0) {
+        throw new BadRequestException('Không đóng ca khi còn bill offline chưa đồng bộ');
+      }
+      const counted = counts.reduce((s, c) => s + c.denomination * c.quantity, 0);
+      const expected = await this.expectedCash(user.tenantId, shiftId);
+      const difference = counted - expected;
+      const over = Math.abs(difference) > SHIFT_DIFF_THRESHOLD;
+      let approvedById: string | null = null;
+      if (over) {
+        if (!managerPin) {
+          throw new ForbiddenException('Chênh lệch vượt ngưỡng, cần quản lý duyệt');
+        }
+        const manager = await this.verifyManagerPin(user.tenantId, shift.branchId, managerPin);
+        approvedById = manager.id;
+      }
+      await tx.cashCount.deleteMany({
+        where: { tenantId: user.tenantId, shiftId },
+      });
+      if (counts.length) {
+        await tx.cashCount.createMany({
+          data: counts.map((c) => ({
+            tenantId: user.tenantId,
+            shiftId,
+            denomination: c.denomination,
+            quantity: c.quantity,
+          })),
+        });
+      }
+      return tx.shift.update({
+        where: { id: shiftId },
+        data: {
+          status: 'CLOSED',
+          closedById: user.sub,
+          closedAt: new Date(),
+          expectedCash: toDecimal(expected),
+          countedCash: toDecimal(counted),
+          difference: toDecimal(difference),
+          approvedById,
+        },
+      });
     });
     await this.audit.append({
       tenantId: user.tenantId,
@@ -203,7 +205,12 @@ export class ShiftsService {
       action: 'SHIFT_CLOSE',
       entityType: 'Shift',
       entityId: shiftId,
-      afterJson: { expected, counted, difference, approvedById },
+      afterJson: {
+        expected: toNumber(closed.expectedCash),
+        counted: toNumber(closed.countedCash),
+        difference: toNumber(closed.difference),
+        approvedById: closed.approvedById,
+      },
     });
     return closed;
   }

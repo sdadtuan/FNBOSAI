@@ -27,18 +27,30 @@ export default function AttendancePage() {
 
   async function load(code = tenantCode) {
     try {
-      const data = await api<PinContext>(`/auth/pin-context?tenantCode=${encodeURIComponent(code)}`);
+      let saved: string | null = null;
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (key?.startsWith(`fnb_device_${code}_`)) {
+          saved = localStorage.getItem(key);
+          if (saved) break;
+        }
+      }
+      if (!saved) {
+        const bare = await api<PinContext>(`/auth/pin-context?tenantCode=${encodeURIComponent(code)}`);
+        setCtx(bare);
+        setBranchId('');
+        setMsg('Thiết bị POS chưa đăng ký. Đăng ký tại màn hình Thiết bị.');
+        return;
+      }
+      const creds = JSON.parse(saved) as { deviceId: string; deviceToken: string };
+      setDeviceId(creds.deviceId);
+      setDeviceToken(creds.deviceToken);
+      const data = await api<PinContext>(`/auth/pin-context?tenantCode=${encodeURIComponent(code)}`, {
+        headers: { 'X-Device-Id': creds.deviceId, 'X-Device-Token': creds.deviceToken },
+      });
       const nextBranch = data.branches[0]?.id ?? '';
       setCtx(data);
       setBranchId(nextBranch);
-      const saved = nextBranch ? localStorage.getItem(deviceKey(code, nextBranch)) : null;
-      if (saved) {
-        const creds = JSON.parse(saved) as { deviceId: string; deviceToken: string };
-        setDeviceId(creds.deviceId);
-        setDeviceToken(creds.deviceToken);
-      } else {
-        setMsg('Thiết bị POS chưa đăng ký. Đăng ký tại màn hình Thiết bị.');
-      }
     } catch (err) {
       setMsg(err instanceof Error ? err.message : 'Không tải được dữ liệu chấm công');
     }

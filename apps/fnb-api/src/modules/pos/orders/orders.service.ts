@@ -16,6 +16,7 @@ import {
   SHIFT_APPROVE_ROLES,
 } from '../../../common/types';
 import { assertBranchAccess } from '../../../common/branch-scope';
+import { assertPeriodOpenForBranch, isPeriodClosedForBranch } from '../../../common/accounting-period';
 import { serializeDecimals, toDecimal, toNumber } from '../../../common/money';
 import { PricingService, LineInput, QuotedLine } from '../pricing/pricing.service';
 import { ShiftsService } from '../shifts/shifts.service';
@@ -142,6 +143,10 @@ export class OrdersService {
       include: this.include,
     });
     if (existing) {
+      assertBranchAccess(user, existing.branchId);
+      if (existing.branchId !== dto.branchId) {
+        throw new ForbiddenException('Bạn không được thao tác trên chi nhánh này');
+      }
       if (existing.idempotencyKey === dto.idempotencyKey && existing.orderType !== dto.orderType) {
         throw new ConflictException('Idempotency key đã dùng cho nội dung khác');
       }
@@ -207,6 +212,7 @@ export class OrdersService {
             include: this.include,
           });
           if (raced && (raced.status !== 'OPEN' || raced.lines.length >= quoted.length)) {
+            assertBranchAccess(user, raced.branchId);
             return this.hideCost(user, raced);
           }
           await new Promise((resolve) => setTimeout(resolve, 50));
@@ -218,7 +224,10 @@ export class OrdersService {
           },
           include: this.include,
         });
-        if (raced) return this.hideCost(user, raced);
+        if (raced) {
+          assertBranchAccess(user, raced.branchId);
+          return this.hideCost(user, raced);
+        }
       }
       throw err;
     }
@@ -324,7 +333,14 @@ export class OrdersService {
 
   async hold(user: AuthUser, id: string) {
     const order = await this.requireMutable(user, id);
-    await this.prisma.order.update({ where: { id: order.id }, data: { status: 'HELD' } });
+    await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM orders WHERE id = ${id} AND tenant_id = ${user.tenantId} FOR UPDATE`;
+      const locked = await tx.order.findFirst({ where: { id, tenantId: user.tenantId } });
+      if (!locked || (locked.status !== 'OPEN' && locked.status !== 'HELD')) {
+        throw new BadRequestException('Bill đã thanh toán không được sửa');
+      }
+      await tx.order.update({ where: { id: order.id }, data: { status: 'HELD' } });
+    });
     return this.get(user, id);
   }
 
@@ -332,7 +348,12 @@ export class OrdersService {
     const order = await this.get(user, id);
     if (order.status !== 'HELD') throw new BadRequestException('Đơn không ở trạng thái treo');
     await this.shifts.requireOpenShift(user.tenantId, order.branchId);
-    await this.prisma.order.update({ where: { id }, data: { status: 'OPEN' } });
+    await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM orders WHERE id = ${id} AND tenant_id = ${user.tenantId} FOR UPDATE`;
+      const locked = await tx.order.findFirst({ where: { id, tenantId: user.tenantId } });
+      if (!locked || locked.status !== 'HELD') throw new BadRequestException('Đơn không ở trạng thái treo');
+      await tx.order.update({ where: { id }, data: { status: 'OPEN' } });
+    });
     return this.get(user, id);
   }
 
@@ -361,14 +382,21 @@ export class OrdersService {
     } else if (SHIFT_APPROVE_ROLES.includes(user.roleCode)) {
       approvedBy = user.sub;
     }
-    await this.prisma.order.update({
-      where: { id },
-      data: {
-        discountTotal: toDecimal(amount),
-        discountPercent: dto.percent ?? null,
-        discountReason: dto.reason,
-        discountApprovedBy: approvedBy,
-      },
+    await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM orders WHERE id = ${id} AND tenant_id = ${user.tenantId} FOR UPDATE`;
+      const locked = await tx.order.findFirst({ where: { id, tenantId: user.tenantId } });
+      if (!locked || (locked.status !== 'OPEN' && locked.status !== 'HELD')) {
+        throw new BadRequestException('Bill đã thanh toán không được sửa');
+      }
+      await tx.order.update({
+        where: { id },
+        data: {
+          discountTotal: toDecimal(amount),
+          discountPercent: dto.percent ?? null,
+          discountReason: dto.reason,
+          discountApprovedBy: approvedBy,
+        },
+      });
     });
     await this.recalc(user.tenantId, id);
     await this.audit.append({
@@ -406,6 +434,10 @@ export class OrdersService {
       throw new BadRequestException('Chỉ thanh toán đơn đang mở');
     }
     await this.shifts.requireOpenShift(user.tenantId, order.branchId);
+    const occurredAt = dto.occurredAt ? new Date(dto.occurredAt) : new Date();
+    if (!opts?.fromSync) {
+      await assertPeriodOpenForBranch(this.prisma, user.tenantId, order.branchId, occurredAt);
+    }
     await this.recalc(user.tenantId, id);
     const fresh = await this.get(user, id);
     if (!fresh.lines.length) throw new BadRequestException('Đơn chưa có món');
@@ -436,6 +468,11 @@ export class OrdersService {
         return again.responseJson;
       }
 
+      await tx.$queryRaw`SELECT id FROM shifts WHERE id = ${order.shiftId} AND tenant_id = ${user.tenantId} FOR UPDATE`;
+      const shift = await tx.shift.findFirst({ where: { id: order.shiftId, tenantId: user.tenantId } });
+      if (!shift || shift.status !== 'OPEN') {
+        throw new BadRequestException('Ca đã khoá');
+      }
       await tx.$queryRaw`SELECT id FROM orders WHERE id = ${id} AND tenant_id = ${user.tenantId} FOR UPDATE`;
       const locked = await tx.order.findFirst({
         where: { id, tenantId: user.tenantId },
@@ -443,6 +480,9 @@ export class OrdersService {
       if (!locked) throw new NotFoundException('Không tìm thấy đơn');
       if (locked.status === 'PAID') {
         return this.get(user, id);
+      }
+      if (locked.status !== 'OPEN') {
+        throw new BadRequestException('Chỉ thanh toán đơn đang mở');
       }
 
       for (const p of dto.payments) {
@@ -465,7 +505,7 @@ export class OrdersService {
 
       await tx.order.update({
         where: { id: locked.id },
-        data: { status: 'PAID', paidAt: new Date() },
+        data: { status: 'PAID', paidAt: occurredAt },
       });
 
       await this.paidHook.onPaidInTransaction(tx, {
@@ -543,7 +583,9 @@ export class OrdersService {
       },
       include: this.include,
     });
+    if (existing) assertBranchAccess(user, existing.branchId);
     if (existing?.status === 'PAID') return this.hideCost(user, existing);
+    if (existing?.pendingPeriodReview) return this.hideCost(user, existing);
 
     let created =
       existing ??
@@ -572,6 +614,16 @@ export class OrdersService {
       created && typeof created === 'object' && 'id' in created ? String(created.id) : '';
     if (!createdId) throw new BadRequestException('Không tạo được đơn đồng bộ');
 
+    const occurredAt = dto.occurredAt ? new Date(dto.occurredAt) : new Date();
+    if (await isPeriodClosedForBranch(this.prisma, user.tenantId, dto.branchId, occurredAt)) {
+      await this.prisma.order.update({
+        where: { id: createdId },
+        data: { status: 'HELD', pendingPeriodReview: true },
+      });
+      const held = await this.get(user, createdId);
+      return this.hideCost(user, held);
+    }
+
     const paid = await this.pay(
       user,
       createdId,
@@ -580,6 +632,7 @@ export class OrdersService {
         payments: dto.payments,
         clientGrandTotal: dto.clientGrandTotal,
         offline: true,
+        occurredAt: dto.occurredAt,
       },
       { fromSync: true },
     );
@@ -608,10 +661,26 @@ export class OrdersService {
     if (!dto.managerPin) {
       throw new BadRequestException('Huỷ/hoàn bill bắt buộc PIN quản lý');
     }
+    if (dto.idempotencyKey) {
+      const cached = await this.prisma.idempotencyKey.findFirst({
+        where: { tenantId: user.tenantId, endpoint: 'POST /pos/orders/:id/void', key: dto.idempotencyKey },
+      });
+      if (cached) return this.hideCost(user, cached.responseJson);
+      const replay = await this.prisma.orderVoidRefund.findFirst({
+        where: { tenantId: user.tenantId, idempotencyKey: dto.idempotencyKey },
+      });
+      if (replay) return this.get(user, replay.orderId);
+    }
     const order = await this.get(user, id);
     if (order.status !== 'PAID') {
       throw new BadRequestException('Chỉ huỷ/hoàn bill đã thanh toán');
     }
+    await assertPeriodOpenForBranch(
+      this.prisma,
+      user.tenantId,
+      order.branchId,
+      dto.occurredAt ? new Date(dto.occurredAt) : new Date(),
+    );
     const manager = await this.shifts.verifyManagerPin(
       user.tenantId,
       order.branchId,
@@ -626,20 +695,32 @@ export class OrdersService {
     if (amount <= 0 || amount > grandTotal - alreadyRefunded) {
       throw new BadRequestException('Số tiền hoàn không hợp lệ');
     }
-    const partial = dto.type === 'REFUND' && amount < grandTotal - alreadyRefunded;
+    const remaining = grandTotal - alreadyRefunded;
+    const partial = dto.type === 'REFUND' && amount < remaining;
     const nextStatus = partial ? 'PAID' : dto.type === 'REFUND' ? 'REFUNDED' : 'VOIDED';
     const openShift = await this.shifts.requireOpenShift(user.tenantId, order.branchId);
+    const ratio = grandTotal > 0 ? amount / grandTotal : 1;
     await this.prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM orders WHERE id = ${id} AND tenant_id = ${user.tenantId} FOR UPDATE`;
       const locked = await tx.order.findFirst({ where: { id, tenantId: user.tenantId } });
       if (!locked || locked.status !== 'PAID') {
         throw new BadRequestException('Chỉ huỷ/hoàn bill đã thanh toán');
       }
-      const already = await tx.orderVoidRefund.findFirst({
-        where: { tenantId: user.tenantId, orderId: id },
-      });
-      if (already) {
-        throw new BadRequestException('Bill đã được huỷ hoặc hoàn');
+      if (dto.idempotencyKey) {
+        const replay = await tx.orderVoidRefund.findFirst({
+          where: { tenantId: user.tenantId, idempotencyKey: dto.idempotencyKey },
+        });
+        if (replay) return;
+      }
+      const lockedRefunded = toNumber(locked.refundedTotal);
+      if (amount > grandTotal - lockedRefunded) {
+        throw new BadRequestException('Số tiền hoàn không hợp lệ');
+      }
+      if (dto.type === 'VOID') {
+        const alreadyVoid = await tx.orderVoidRefund.findFirst({
+          where: { tenantId: user.tenantId, orderId: id },
+        });
+        if (alreadyVoid) throw new BadRequestException('Bill đã được huỷ hoặc hoàn');
       }
       await tx.orderVoidRefund.create({
         data: {
@@ -650,11 +731,12 @@ export class OrdersService {
           amount: toDecimal(amount),
           requestedBy: user.sub,
           approvedBy: manager.id,
+          idempotencyKey: dto.idempotencyKey,
         },
       });
       await tx.order.update({
         where: { id },
-        data: { status: nextStatus, refundedTotal: toDecimal(alreadyRefunded + amount) },
+        data: { status: nextStatus, refundedTotal: toDecimal(lockedRefunded + amount) },
       });
       await tx.orderLine.updateMany({
         where: { tenantId: user.tenantId, orderId: id },
@@ -672,15 +754,32 @@ export class OrdersService {
           },
         });
       }
-      if (!partial) {
-        await this.inventory.reverseForVoid(tx, {
-          tenantId: user.tenantId,
-          branchId: order.branchId,
-          orderId: id,
-          actorId: manager.id,
-        });
-      }
+      await this.inventory.reverseForVoid(tx, {
+        tenantId: user.tenantId,
+        branchId: order.branchId,
+        orderId: id,
+        actorId: manager.id,
+        ratio,
+      });
     });
+    const result = await this.get(user, id);
+    if (dto.idempotencyKey) {
+      try {
+        await this.prisma.idempotencyKey.create({
+          data: {
+            tenantId: user.tenantId,
+            key: dto.idempotencyKey,
+            endpoint: 'POST /pos/orders/:id/void',
+            orderId: id,
+            requestHash: dto.idempotencyKey,
+            responseJson: serializeDecimals(result) as Prisma.InputJsonValue,
+            expiresAt: new Date(Date.now() + 7 * 24 * 3600 * 1000),
+          },
+        });
+      } catch (err) {
+        if (!(err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002')) throw err;
+      }
+    }
     await this.audit.append({
       tenantId: user.tenantId,
       branchId: order.branchId,
@@ -694,7 +793,7 @@ export class OrdersService {
         approvedBy: manager.id,
       },
     });
-    return this.get(user, id);
+    return result;
   }
 
   vietqr(order: { orderNo: string; grandTotal: unknown; tenantId: string }) {
@@ -736,7 +835,14 @@ export class OrdersService {
   async cancel(user: AuthUser, id: string, reasonText: string) {
     if (!reasonText?.trim()) throw new BadRequestException('Huỷ đơn bắt buộc có lý do');
     const order = await this.requireMutable(user, id);
-    await this.prisma.order.update({ where: { id: order.id }, data: { status: 'CANCELLED' } });
+    await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM orders WHERE id = ${id} AND tenant_id = ${user.tenantId} FOR UPDATE`;
+      const locked = await tx.order.findFirst({ where: { id, tenantId: user.tenantId } });
+      if (!locked || (locked.status !== 'OPEN' && locked.status !== 'HELD')) {
+        throw new BadRequestException('Chỉ huỷ đơn đang mở hoặc đang treo');
+      }
+      await tx.order.update({ where: { id: order.id }, data: { status: 'CANCELLED' } });
+    });
     await this.audit.append({
       tenantId: user.tenantId,
       branchId: order.branchId,

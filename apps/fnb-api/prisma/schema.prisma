@@ -744,6 +744,7 @@ model Order {
   paidAt           DateTime?   @map("paid_at")
   stockPosted      Boolean     @default(false) @map("stock_posted")
   stockNeedsReview Boolean     @default(false) @map("stock_needs_review")
+  pendingPeriodReview Boolean  @default(false) @map("pending_period_review")
   createdById      String      @map("created_by")
   createdAt        DateTime    @default(now()) @map("created_at")
   updatedAt        DateTime    @updatedAt @map("updated_at")
@@ -848,11 +849,12 @@ model OrderVoidRefund {
   requestedBy  String         @map("requested_by")
   approvedBy   String         @map("approved_by")
   approvedAt   DateTime       @default(now()) @map("approved_at")
+  idempotencyKey String?      @map("idempotency_key")
 
   tenant Tenant @relation(fields: [tenantId], references: [id])
   order  Order  @relation(fields: [orderId], references: [id])
 
-  @@unique([orderId])
+  @@unique([tenantId, idempotencyKey])
   @@index([tenantId])
   @@index([tenantId, orderId])
   @@map("order_voids_refunds")
@@ -1134,6 +1136,7 @@ model StockCount {
   status      StockCountStatus @default(DRAFT)
   createdBy   String           @map("created_by")
   approvedBy  String?          @map("approved_by")
+  occurredAt  DateTime         @default(now()) @map("occurred_at")
   createdAt   DateTime         @default(now()) @map("created_at")
   updatedAt   DateTime         @updatedAt @map("updated_at")
 

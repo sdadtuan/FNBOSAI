@@ -7,6 +7,7 @@ import { Roles } from '../../common/decorators/roles.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { AuthUser, CHAIN_PNL_ROLES, FINANCE_VIEW_ROLES, FINANCE_WRITE_ROLES } from '../../common/types';
 import { FinanceService } from './finance.service';
+import { CashbookCreateDto, DepositDto, PeriodDto, ReverseCashbookDto } from './dto';
 
 @Controller('finance')
 @UseGuards(JwtAuthGuard, TenantGuard, RolesGuard)
@@ -49,7 +50,7 @@ export class FinanceController {
 
   @Post('cashbook')
   @Roles(...FINANCE_WRITE_ROLES)
-  createCashbook(@CurrentUser() user: AuthUser, @Body() dto: Parameters<FinanceService['createCashbook']>[1]) {
+  createCashbook(@CurrentUser() user: AuthUser, @Body() dto: CashbookCreateDto) {
     return this.finance.createCashbook(user, dto);
   }
 
@@ -67,8 +68,8 @@ export class FinanceController {
 
   @Post('cashbook/:id/reverse')
   @Roles(...FINANCE_WRITE_ROLES)
-  reverseCashbook(@CurrentUser() user: AuthUser, @Param('id') id: string, @Body() dto: { reason: string }) {
-    return this.finance.reverseCashbook(user, id, dto.reason);
+  reverseCashbook(@CurrentUser() user: AuthUser, @Param('id') id: string, @Body() dto: ReverseCashbookDto) {
+    return this.finance.reverseCashbook(user, id, dto.reason, dto.occurredAt);
   }
 
   @Get('cash-accounts')
@@ -78,7 +79,7 @@ export class FinanceController {
 
   @Post('cash-accounts/deposit')
   @Roles(...FINANCE_WRITE_ROLES)
-  deposit(@CurrentUser() user: AuthUser, @Body() dto: { branchId: string; amount: number }) {
+  deposit(@CurrentUser() user: AuthUser, @Body() dto: DepositDto) {
     return this.finance.depositCash(user, dto);
   }
 

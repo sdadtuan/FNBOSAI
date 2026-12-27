@@ -215,6 +215,7 @@ export class EmployeesService {
     });
     if (!before) throw new NotFoundException('Không tìm thấy nhân viên');
     await this.get(user, id);
+    assertCanManageEmployee(user, before);
     const emp = await this.prisma.employee.update({
       where: { id },
       data: { pinFailedAttempts: 0, pinLockedUntil: null },

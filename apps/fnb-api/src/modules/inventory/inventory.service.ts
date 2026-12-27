@@ -14,6 +14,7 @@ import {
   INVENTORY_APPROVE_ROLES,
 } from '../../common/types';
 import { assertBranchAccess, scopedBranchIds } from '../../common/branch-scope';
+import { assertPeriodOpenForBranch } from '../../common/accounting-period';
 import { toNumber } from '../../common/money';
 
 type Tx = Prisma.TransactionClient;
@@ -27,7 +28,11 @@ export class InventoryService {
     private readonly audit: AuditService,
   ) {}
 
-  async assertPeriodOpen(tenantId: string, date: Date) {
+  async assertPeriodOpen(tenantId: string, date: Date, branchId?: string) {
+    if (branchId) {
+      await assertPeriodOpenForBranch(this.prisma, tenantId, branchId, date);
+      return;
+    }
     const period = `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}`;
     const locked = await this.prisma.accountingPeriod.findFirst({
       where: { tenantId, period, status: 'CLOSED' },
@@ -291,7 +296,7 @@ export class InventoryService {
     },
   ) {
     assertBranchAccess(user, dto.branchId);
-    await this.assertPeriodOpen(user.tenantId, new Date());
+    await this.assertPeriodOpen(user.tenantId, new Date(), dto.branchId);
     if (dto.idempotencyKey) {
       const cached = await this.prisma.idempotencyKey.findFirst({
         where: { tenantId: user.tenantId, key: dto.idempotencyKey },
@@ -334,7 +339,7 @@ export class InventoryService {
           inputUnit: line.unitName,
         });
       }
-      return this.postDoc(tx, {
+      const doc = await this.postDoc(tx, {
         tenantId: user.tenantId,
         branchId: dto.branchId,
         warehouseId: wh.id,
@@ -345,6 +350,22 @@ export class InventoryService {
         lines,
         inbound: true,
       });
+      if (dto.unpaid && dto.supplierId) {
+        const supplier = await tx.supplier.findFirst({
+          where: { id: dto.supplierId, tenantId: user.tenantId },
+        });
+        if (!supplier) throw new BadRequestException('Nhà cung cấp không hợp lệ');
+        const amount = doc.lines.reduce((s, l) => s + toNumber(l.amount), 0);
+        await tx.supplierPayable.create({
+          data: {
+            tenantId: user.tenantId,
+            supplierId: dto.supplierId,
+            stockDocId: doc.id,
+            amount,
+          },
+        });
+      }
+      return doc;
     });
     await this.audit.append({
       tenantId: user.tenantId,
@@ -354,17 +375,6 @@ export class InventoryService {
       entityType: 'StockDoc',
       entityId: posted.id,
     });
-    if (dto.unpaid && dto.supplierId) {
-      const amount = posted.lines.reduce((s, l) => s + toNumber(l.amount), 0);
-      await this.prisma.supplierPayable.create({
-        data: {
-          tenantId: user.tenantId,
-          supplierId: dto.supplierId,
-          stockDocId: posted.id,
-          amount,
-        },
-      });
-    }
     if (dto.idempotencyKey) {
       await this.prisma.idempotencyKey.create({
         data: {
@@ -381,10 +391,11 @@ export class InventoryService {
 
   async waste(
     user: AuthUser,
-    dto: { branchId: string; reason: string; lines: { ingredientId: string; qtyBase: number }[] },
+    dto: { branchId: string; reason: string; occurredAt?: string; lines: { ingredientId: string; qtyBase: number }[] },
   ) {
     if (!dto.reason?.trim()) throw new BadRequestException('Hao hụt bắt buộc có lý do');
     assertBranchAccess(user, dto.branchId);
+    await this.assertPeriodOpen(user.tenantId, dto.occurredAt ? new Date(dto.occurredAt) : new Date(), dto.branchId);
     for (const line of dto.lines) {
       if (!(line.qtyBase > 0)) throw new BadRequestException('Số lượng phải dương');
       const ing = await this.prisma.ingredient.findFirst({
@@ -414,9 +425,11 @@ export class InventoryService {
 
   async createCount(
     user: AuthUser,
-    dto: { branchId: string; lines: { ingredientId: string; countedQty: number }[] },
+    dto: { branchId: string; occurredAt?: string; lines: { ingredientId: string; countedQty: number }[] },
   ) {
     assertBranchAccess(user, dto.branchId);
+    const occurredAt = dto.occurredAt ? new Date(dto.occurredAt) : new Date();
+    await this.assertPeriodOpen(user.tenantId, occurredAt, dto.branchId);
     const wh = await this.defaultWarehouse(user.tenantId, dto.branchId);
     const lines = [];
     for (const line of dto.lines) {
@@ -441,6 +454,7 @@ export class InventoryService {
         warehouseId: wh.id,
         status: 'PENDING',
         createdBy: user.sub,
+        occurredAt,
         lines: { create: lines },
       },
       include: { lines: true },
@@ -457,6 +471,7 @@ export class InventoryService {
     });
     if (!count) throw new NotFoundException('Không tìm thấy phiếu kiểm kê');
     assertBranchAccess(user, count.warehouse.branchId);
+    await this.assertPeriodOpen(user.tenantId, count.occurredAt, count.warehouse.branchId);
     if (count.status === 'APPROVED') {
       return { countId: count.id, doc: null, replayed: true };
     }
@@ -648,6 +663,7 @@ export class InventoryService {
       lines: docLines,
     });
 
+    const fifoUnit = new Map(doc.lines.map((l) => [l.ingredientId, toNumber(l.unitCost)]));
     for (const line of order.lines) {
       const snap = (await tx.orderLine.findFirst({ where: { id: line.id } }))?.bomSnapshot as
         | { recipeId: string }[]
@@ -665,7 +681,11 @@ export class InventoryService {
             const bal = await tx.stockBalance.findFirst({
               where: { tenantId: ctx.tenantId, warehouseId: wh.id, ingredientId: rl.ingredientId },
             });
-            cost += toNumber(rl.qtyBase) * wasteFactor * line.qty * toNumber(bal?.avgCost ?? 0);
+            const unit =
+              tenant.costingMethod === 'FIFO'
+                ? (fifoUnit.get(rl.ingredientId) ?? toNumber(bal?.avgCost ?? 0))
+                : toNumber(bal?.avgCost ?? 0);
+            cost += toNumber(rl.qtyBase) * wasteFactor * line.qty * unit;
           }
         }
       }
@@ -699,21 +719,15 @@ export class InventoryService {
 
   async reverseForVoid(
     tx: Tx,
-    ctx: { tenantId: string; branchId: string; orderId: string; actorId: string },
+    ctx: { tenantId: string; branchId: string; orderId: string; actorId: string; ratio?: number },
   ) {
     const sale = await tx.stockDoc.findFirst({
       where: { tenantId: ctx.tenantId, refOrderId: ctx.orderId, docType: 'SALE_BOM' },
       include: { lines: true },
     });
     if (!sale) return null;
-    const already = await tx.stockDoc.findFirst({
-      where: {
-        tenantId: ctx.tenantId,
-        refOrderId: ctx.orderId,
-        docType: { in: ['RETURN', 'WASTE'] },
-      },
-    });
-    if (already) return already;
+    const ratio = Math.min(1, Math.max(0, ctx.ratio ?? 1));
+    if (ratio <= 0) return null;
 
     const order = await tx.order.findFirst({
       where: { id: ctx.orderId, tenantId: ctx.tenantId },
@@ -731,7 +745,7 @@ export class InventoryService {
 
     for (const line of order.lines) {
       const snap = (line.bomSnapshot as { recipeId: string }[] | null) ?? [];
-      const ratio = line.prepStatus === 'QUEUED' ? 1 : line.prepStatus === 'IN_PROGRESS' ? 0.5 : 0;
+      const prepRatio = line.prepStatus === 'QUEUED' ? 1 : line.prepStatus === 'IN_PROGRESS' ? 0.5 : 0;
       for (const s of snap) {
         const recipe = await tx.recipe.findFirst({
           where: { id: s.recipeId },
@@ -740,9 +754,9 @@ export class InventoryService {
         if (!recipe) continue;
         const wasteFactor = 1 + toNumber(recipe.wastePct) / 100;
         for (const rl of recipe.lines) {
-          const qty = toNumber(rl.qtyBase) * wasteFactor * line.qty;
-          usageReturn.set(rl.ingredientId, (usageReturn.get(rl.ingredientId) ?? 0) + qty * ratio);
-          usageWaste.set(rl.ingredientId, (usageWaste.get(rl.ingredientId) ?? 0) + qty * (1 - ratio));
+          const qty = toNumber(rl.qtyBase) * wasteFactor * line.qty * ratio;
+          usageReturn.set(rl.ingredientId, (usageReturn.get(rl.ingredientId) ?? 0) + qty * prepRatio);
+          usageWaste.set(rl.ingredientId, (usageWaste.get(rl.ingredientId) ?? 0) + qty * (1 - prepRatio));
         }
       }
     }
@@ -1072,7 +1086,10 @@ export class InventoryService {
     dto: { fromBranchId: string; toBranchId: string; lines: Array<{ ingredientId: string; qtyBase: number }> },
   ) {
     assertBranchAccess(user, dto.fromBranchId);
-    await this.assertPeriodOpen(user.tenantId, new Date());
+    await this.assertPeriodOpen(user.tenantId, new Date(), dto.fromBranchId);
+    for (const line of dto.lines) {
+      if (!(line.qtyBase > 0)) throw new BadRequestException('Số lượng chuyển phải dương');
+    }
     return this.prisma.$transaction(async (tx) => {
       const fromWh = await this.defaultWarehouse(user.tenantId, dto.fromBranchId, tx);
       const toWh = await this.defaultWarehouse(user.tenantId, dto.toBranchId, tx);
@@ -1132,8 +1149,13 @@ export class InventoryService {
     if (!transfer) throw new NotFoundException('Không tìm thấy phiếu chuyển kho');
     assertBranchAccess(user, transfer.toBranchId);
     if (transfer.status !== 'IN_TRANSIT') throw new BadRequestException('Phiếu chuyển kho đã nhận');
-    await this.assertPeriodOpen(user.tenantId, new Date());
+    await this.assertPeriodOpen(user.tenantId, new Date(), transfer.toBranchId);
     return this.prisma.$transaction(async (tx) => {
+      const claimed = await tx.stockTransfer.updateMany({
+        where: { id, tenantId: user.tenantId, status: 'IN_TRANSIT' },
+        data: { status: 'RECEIVED' },
+      });
+      if (claimed.count === 0) throw new BadRequestException('Phiếu chuyển kho đã nhận');
       const inLines = [];
       for (const line of transfer.lines) {
         const received = dto.lines.find((l) => l.ingredientId === line.ingredientId)?.qtyBase ?? 0;
@@ -1182,7 +1204,7 @@ export class InventoryService {
       });
       return tx.stockTransfer.update({
         where: { id },
-        data: { status: 'RECEIVED', inDocId: inDoc.id },
+        data: { inDocId: inDoc.id },
         include: { lines: true },
       });
     });
@@ -1213,6 +1235,11 @@ export class InventoryService {
       where: { id: dto.supplierId, tenantId: user.tenantId },
     });
     if (!supplier) throw new BadRequestException('Nhà cung cấp không hợp lệ');
+    for (const line of dto.lines) {
+      if (!(line.qty > 0) || line.unitCost < 0) {
+        throw new BadRequestException('Số lượng đơn mua phải dương');
+      }
+    }
     return this.prisma.purchaseOrder.create({
       data: {
         tenantId: user.tenantId,
@@ -1239,6 +1266,12 @@ export class InventoryService {
     });
     if (!po) throw new NotFoundException('Không tìm thấy đơn mua');
     if (po.status === 'RECEIVED') throw new BadRequestException('Đơn mua đã nhận');
+    const claimed = await this.prisma.purchaseOrder.updateMany({
+      where: { id, tenantId: user.tenantId, status: 'ORDERED' },
+      data: { status: 'RECEIVED' },
+    });
+    if (claimed.count === 0) throw new BadRequestException('Đơn mua đã nhận');
+    try {
     const receipt = await this.receive(user, {
       branchId: po.branchId,
       supplierName: po.supplier.name,
@@ -1251,8 +1284,14 @@ export class InventoryService {
         unitCost: toNumber(l.unitCost),
       })),
     });
-    await this.prisma.purchaseOrder.update({ where: { id }, data: { status: 'RECEIVED' } });
     return receipt;
+    } catch (err) {
+      await this.prisma.purchaseOrder.updateMany({
+        where: { id, tenantId: user.tenantId, status: 'RECEIVED' },
+        data: { status: 'ORDERED' },
+      });
+      throw err;
+    }
   }
 
   async listPurchaseOrders(user: AuthUser) {

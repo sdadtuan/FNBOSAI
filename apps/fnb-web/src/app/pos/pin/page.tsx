@@ -46,24 +46,44 @@ export default function PinPage() {
     throw new Error('Thiết bị POS chưa được đăng ký. Chủ quán hoặc quản lý chi nhánh cần đăng ký tại màn hình Thiết bị POS.');
   }
 
+  function savedDevices(code: string): DeviceCreds | null {
+    if (branchId) {
+      const current = readDevice(code, branchId);
+      if (current) return current;
+    }
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key?.startsWith(`fnb_device_${code}_`)) {
+        const raw = localStorage.getItem(key);
+        if (raw) return JSON.parse(raw) as DeviceCreds;
+      }
+    }
+    if (deviceId && deviceToken) return { deviceId, deviceToken };
+    return null;
+  }
+
   async function loadContext(code = tenantCode) {
     setMsg('');
     try {
-      const base = await api<PinContext>(`/auth/pin-context?tenantCode=${encodeURIComponent(code)}`);
-      const nextBranchId = branchId && base.branches.some((b) => b.id === branchId) ? branchId : base.branches[0]?.id ?? '';
-      let data = base;
-      const saved = nextBranchId ? readDevice(code, nextBranchId) : null;
+      const saved = savedDevices(code);
       setHasDevice(Boolean(saved));
-      if (saved) {
-        setDeviceId(saved.deviceId);
-        setDeviceToken(saved.deviceToken);
-        data = await api<PinContext>(
-          `/auth/pin-context?tenantCode=${encodeURIComponent(code)}&deviceId=${encodeURIComponent(saved.deviceId)}&deviceToken=${encodeURIComponent(saved.deviceToken)}`,
-        );
+      if (!saved) {
+        const base = await api<PinContext>(`/auth/pin-context?tenantCode=${encodeURIComponent(code)}`);
+        setCtx(base);
+        setBranchId('');
+        setMsg('Thiết bị này chưa được đăng ký. Dán mã thiết bị do quản lý cấp.');
+        return;
       }
+      setDeviceId(saved.deviceId);
+      setDeviceToken(saved.deviceToken);
+      const data = await api<PinContext>(`/auth/pin-context?tenantCode=${encodeURIComponent(code)}`, {
+        headers: { 'X-Device-Id': saved.deviceId, 'X-Device-Token': saved.deviceToken },
+      });
+      const nextBranchId = data.branches[0]?.id ?? '';
+      if (nextBranchId) localStorage.setItem(deviceKey(code, nextBranchId), JSON.stringify(saved));
       setCtx(data);
       setBranchId(nextBranchId);
-      if (!saved) setMsg('Thiết bị này chưa được đăng ký. Dán mã thiết bị do quản lý cấp.');
+      if (!data.branches.length) setMsg('Thiết bị không hợp lệ hoặc đã bị thu hồi.');
     } catch (err) {
       setCtx(null);
       setMsg(err instanceof Error ? err.message : 'Không tải được thương hiệu');
@@ -161,7 +181,8 @@ export default function PinPage() {
                     return;
                   }
                   const data = await api<PinContext>(
-                    `/auth/pin-context?tenantCode=${encodeURIComponent(tenantCode)}&deviceId=${encodeURIComponent(saved.deviceId)}&deviceToken=${encodeURIComponent(saved.deviceToken)}`,
+                    `/auth/pin-context?tenantCode=${encodeURIComponent(tenantCode)}`,
+                    { headers: { 'X-Device-Id': saved.deviceId, 'X-Device-Token': saved.deviceToken } },
                   );
                   setCtx(data);
                 } catch (err) {

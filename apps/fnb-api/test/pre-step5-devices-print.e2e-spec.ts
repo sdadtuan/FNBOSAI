@@ -79,7 +79,8 @@ describe('Pre-step 5 device registration and concurrent print set', () => {
 
     const ctx = await request(app.getHttpServer())
       .get('/api/auth/pin-context')
-      .query({ tenantCode: 'CAFE_ALPHA', deviceId, deviceToken });
+      .query({ tenantCode: 'CAFE_ALPHA' })
+      .set({ 'X-Device-Id': deviceId, 'X-Device-Token': deviceToken });
     expect(ctx.body.employees.length).toBeGreaterThan(0);
 
     await request(app.getHttpServer())
@@ -89,7 +90,8 @@ describe('Pre-step 5 device registration and concurrent print set', () => {
 
     const revokedCtx = await request(app.getHttpServer())
       .get('/api/auth/pin-context')
-      .query({ tenantCode: 'CAFE_ALPHA', deviceId, deviceToken });
+      .query({ tenantCode: 'CAFE_ALPHA' })
+      .set({ 'X-Device-Id': deviceId, 'X-Device-Token': deviceToken });
     expect(revokedCtx.body.employees ?? []).toHaveLength(0);
 
     const prisma = prismaOf(app);

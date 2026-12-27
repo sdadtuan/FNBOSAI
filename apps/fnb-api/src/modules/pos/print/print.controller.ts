@@ -1,4 +1,6 @@
-import { Body, Controller, Get, Headers, Param, Post, Query, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Headers, Param, Post, Query, Req, UseGuards } from '@nestjs/common';
+import { Request } from 'express';
+import { AuthService } from '../../core/auth/auth.service';
 import { JwtAuthGuard } from '../../../common/guards/jwt-auth.guard';
 import { TenantGuard } from '../../../common/guards/tenant.guard';
 import { RolesGuard } from '../../../common/guards/roles.guard';
@@ -36,7 +38,29 @@ export class PrintJobsController {
 
 @Controller('print-bridge')
 export class PrintBridgeController {
-  constructor(private readonly print: PrintService) {}
+  constructor(
+    private readonly print: PrintService,
+    private readonly auth: AuthService,
+  ) {}
+
+  @Post('authorize')
+  authorize(
+    @Req() req: Request,
+    @Headers('authorization') authorization?: string,
+    @Headers('x-device-id') deviceId?: string,
+    @Headers('x-device-token') deviceToken?: string,
+    @Body() body?: { branchId?: string; payloadBytes?: number },
+  ) {
+    const raw = JSON.stringify(body ?? {});
+    return this.auth.assertPrintAuthorized({
+      authorization,
+      deviceId,
+      deviceToken,
+      branchId: body?.branchId,
+      payloadBytes: body?.payloadBytes ?? raw.length,
+      ip: req.ip,
+    });
+  }
 
   @Get('jobs')
   pending(

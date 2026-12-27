@@ -113,6 +113,10 @@ export class PayOrderDto {
   @IsOptional()
   @IsBoolean()
   offline?: boolean;
+
+  @IsOptional()
+  @IsString()
+  occurredAt?: string;
 }
 
 export class VoidOrderDto {
@@ -133,6 +137,14 @@ export class VoidOrderDto {
   @IsOptional()
   @IsEnum(['QUEUED', 'IN_PROGRESS', 'DONE'] as never)
   prepStatus?: 'QUEUED' | 'IN_PROGRESS' | 'DONE';
+
+  @IsOptional()
+  @IsString()
+  idempotencyKey?: string;
+
+  @IsOptional()
+  @IsString()
+  occurredAt?: string;
 }
 
 export class CancelOrderDto {
@@ -150,6 +162,10 @@ export class SyncOrderDto extends CreateOrderDto {
   @IsOptional()
   @IsNumber()
   clientGrandTotal?: number;
+
+  @IsOptional()
+  @IsString()
+  occurredAt?: string;
 }
 
 export class OpenShiftDto {

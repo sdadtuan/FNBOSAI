@@ -9,6 +9,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../core/audit/audit.service';
 import { AuthUser, CHAIN_PNL_ROLES } from '../../common/types';
 import { assertBranchAccess, scopedBranchIds } from '../../common/branch-scope';
+import { accountingPeriodOf, assertPeriodOpenForBranch } from '../../common/accounting-period';
 import { toNumber } from '../../common/money';
 import { toCsv, toExcelXml } from '../../common/export-safe';
 
@@ -53,7 +54,15 @@ export class FinanceService {
     return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
   }
 
-  async assertPeriodOpen(tenantId: string, date: Date | string) {
+  async periodOfBranch(tenantId: string, branchId: string, date: Date | string) {
+    return accountingPeriodOf(this.prisma, tenantId, branchId, date);
+  }
+
+  async assertPeriodOpen(tenantId: string, date: Date | string, branchId?: string) {
+    if (branchId) {
+      await assertPeriodOpenForBranch(this.prisma, tenantId, branchId, date);
+      return;
+    }
     const period = this.periodOf(date);
     const locked = await this.prisma.accountingPeriod.findFirst({
       where: { tenantId, period, status: 'CLOSED' },
@@ -153,7 +162,8 @@ export class FinanceService {
     },
   ) {
     assertBranchAccess(user, dto.branchId);
-    await this.assertPeriodOpen(user.tenantId, dto.occurredAt);
+    if (!(dto.amount > 0)) throw new BadRequestException('Số tiền phải dương');
+    await this.assertPeriodOpen(user.tenantId, dto.occurredAt, dto.branchId);
     const category = await this.prisma.financeCategory.findFirst({
       where: { id: dto.categoryId, tenantId: user.tenantId, isActive: true },
     });
@@ -170,7 +180,7 @@ export class FinanceService {
         occurredAt: new Date(dto.occurredAt),
         note: dto.note,
         attachmentUrl: dto.attachmentUrl,
-        period: this.periodOf(dto.occurredAt),
+        period: await this.periodOfBranch(user.tenantId, dto.branchId, dto.occurredAt),
         createdById: user.sub,
       },
     });
@@ -190,7 +200,7 @@ export class FinanceService {
     if (!row) throw new NotFoundException('Không tìm thấy phiếu');
     assertBranchAccess(user, row.branchId);
     if (row.status !== 'DRAFT') throw new BadRequestException('Phiếu đã duyệt không được sửa');
-    await this.assertPeriodOpen(user.tenantId, row.occurredAt);
+    await this.assertPeriodOpen(user.tenantId, row.occurredAt, row.branchId);
     return this.prisma.cashbookEntry.update({ where: { id }, data: dto });
   }
 
@@ -199,18 +209,19 @@ export class FinanceService {
     if (!row) throw new NotFoundException('Không tìm thấy phiếu');
     assertBranchAccess(user, row.branchId);
     if (row.status !== 'DRAFT') throw new BadRequestException('Phiếu không ở trạng thái nháp');
-    await this.assertPeriodOpen(user.tenantId, row.occurredAt);
+    await this.assertPeriodOpen(user.tenantId, row.occurredAt, row.branchId);
     const signed = row.direction === 'IN' ? toNumber(row.amount) : -toNumber(row.amount);
     const updated = await this.prisma.$transaction(async (tx) => {
-      const entry = await tx.cashbookEntry.update({
-        where: { id },
+      const claimed = await tx.cashbookEntry.updateMany({
+        where: { id, tenantId: user.tenantId, status: 'DRAFT' },
         data: { status: 'APPROVED', approvedById: user.sub },
       });
+      if (claimed.count === 0) throw new BadRequestException('Phiếu không ở trạng thái nháp');
       await tx.cashAccount.update({
         where: { id: row.cashAccountId },
         data: { balance: { increment: signed } },
       });
-      return entry;
+      return tx.cashbookEntry.findFirstOrThrow({ where: { id } });
     });
     await this.audit.append({
       tenantId: user.tenantId,
@@ -223,13 +234,20 @@ export class FinanceService {
     return updated;
   }
 
-  async reverseCashbook(user: AuthUser, id: string, reason: string) {
+  async reverseCashbook(user: AuthUser, id: string, reason: string, occurredAt?: string) {
     const row = await this.prisma.cashbookEntry.findFirst({ where: { id, tenantId: user.tenantId } });
     if (!row) throw new NotFoundException('Không tìm thấy phiếu');
     assertBranchAccess(user, row.branchId);
     if (row.status !== 'APPROVED') throw new BadRequestException('Chỉ đảo phiếu đã duyệt');
-    await this.assertPeriodOpen(user.tenantId, new Date());
+    const when = occurredAt ? new Date(occurredAt) : new Date();
+    await this.assertPeriodOpen(user.tenantId, when, row.branchId);
+    const reversalPeriod = await this.periodOfBranch(user.tenantId, row.branchId, when);
     const reversal = await this.prisma.$transaction(async (tx) => {
+      const claimed = await tx.cashbookEntry.updateMany({
+        where: { id, tenantId: user.tenantId, status: 'APPROVED' },
+        data: { status: 'REVERSED' },
+      });
+      if (claimed.count === 0) throw new BadRequestException('Chỉ đảo phiếu đã duyệt');
       const created = await tx.cashbookEntry.create({
         data: {
           tenantId: row.tenantId,
@@ -238,18 +256,18 @@ export class FinanceService {
           categoryId: row.categoryId,
           direction: row.direction === 'IN' ? 'OUT' : 'IN',
           amount: row.amount,
-          occurredAt: new Date(),
+          occurredAt: when,
           status: 'APPROVED',
           note: reason,
           source: 'REVERSAL',
-          period: this.periodOf(new Date()),
+          period: reversalPeriod,
           createdById: user.sub,
           approvedById: user.sub,
         },
       });
       await tx.cashbookEntry.update({
         where: { id },
-        data: { status: 'REVERSED', reversedById: created.id },
+        data: { reversedById: created.id },
       });
       const signed = created.direction === 'IN' ? toNumber(created.amount) : -toNumber(created.amount);
       await tx.cashAccount.update({
@@ -285,13 +303,53 @@ export class FinanceService {
 
   async depositCash(user: AuthUser, dto: { branchId: string; amount: number }) {
     assertBranchAccess(user, dto.branchId);
-    await this.assertPeriodOpen(user.tenantId, new Date());
+    if (!(dto.amount > 0)) throw new BadRequestException('Số tiền phải dương');
+    await this.assertPeriodOpen(user.tenantId, new Date(), dto.branchId);
+    await this.ensureDefaults(user.tenantId);
     const cash = await this.cashAccount(user.tenantId, dto.branchId, 'CASH');
     const bank = await this.cashAccount(user.tenantId, dto.branchId, 'BANK');
-    await this.prisma.$transaction([
-      this.prisma.cashAccount.update({ where: { id: cash.id }, data: { balance: { decrement: dto.amount } } }),
-      this.prisma.cashAccount.update({ where: { id: bank.id }, data: { balance: { increment: dto.amount } } }),
-    ]);
+    const category =
+      (await this.prisma.financeCategory.findFirst({ where: { tenantId: user.tenantId, name: 'Khác' } })) ||
+      (await this.prisma.financeCategory.findFirstOrThrow({ where: { tenantId: user.tenantId } }));
+    const period = await this.periodOfBranch(user.tenantId, dto.branchId, new Date());
+    await this.prisma.$transaction(async (tx) => {
+      await tx.cashAccount.update({ where: { id: cash.id }, data: { balance: { decrement: dto.amount } } });
+      await tx.cashAccount.update({ where: { id: bank.id }, data: { balance: { increment: dto.amount } } });
+      await tx.cashbookEntry.create({
+        data: {
+          tenantId: user.tenantId,
+          branchId: dto.branchId,
+          cashAccountId: cash.id,
+          categoryId: category.id,
+          direction: 'OUT',
+          amount: dto.amount,
+          occurredAt: new Date(),
+          status: 'APPROVED',
+          note: 'Nộp tiền mặt vào ngân hàng',
+          source: 'TRANSFER',
+          period,
+          createdById: user.sub,
+          approvedById: user.sub,
+        },
+      });
+      await tx.cashbookEntry.create({
+        data: {
+          tenantId: user.tenantId,
+          branchId: dto.branchId,
+          cashAccountId: bank.id,
+          categoryId: category.id,
+          direction: 'IN',
+          amount: dto.amount,
+          occurredAt: new Date(),
+          status: 'APPROVED',
+          note: 'Nộp tiền mặt vào ngân hàng',
+          source: 'TRANSFER',
+          period,
+          createdById: user.sub,
+          approvedById: user.sub,
+        },
+      });
+    });
     return this.listCashAccounts(user, dto.branchId);
   }
 
@@ -384,12 +442,11 @@ export class FinanceService {
             direction: 'OUT',
             amount: alloc.amount,
             occurredAt: new Date(`${period}-01T00:00:00.000Z`),
-            status: 'APPROVED',
+            status: 'DRAFT',
             note: cost.id,
             source: 'FIXED_COST',
             period,
             createdById: user.sub,
-            approvedById: user.sub,
           },
         });
         created += 1;
@@ -443,12 +500,12 @@ export class FinanceService {
       if (replay) return this.listPayables(user);
     }
     const occurredAt = dto.occurredAt ? new Date(dto.occurredAt) : new Date();
-    await this.assertPeriodOpen(user.tenantId, occurredAt);
     const remaining = toNumber(row.amount) - toNumber(row.paidAmount);
     if (dto.amount <= 0 || dto.amount > remaining) throw new BadRequestException('Số tiền thanh toán không hợp lệ');
     const doc = await this.prisma.stockDoc.findFirst({ where: { id: row.stockDocId, tenantId: user.tenantId } });
     if (!doc) throw new BadRequestException('Không tìm thấy phiếu nhập của công nợ');
     assertBranchAccess(user, doc.branchId);
+    await this.assertPeriodOpen(user.tenantId, occurredAt, doc.branchId);
     const accountType = dto.cashAccountType ?? 'BANK';
     const account = await this.cashAccount(user.tenantId, doc.branchId, accountType);
     await this.ensureDefaults(user.tenantId);
@@ -468,7 +525,7 @@ export class FinanceService {
           occurredAt,
           status: 'APPROVED',
           source: 'PAYABLE',
-          period: this.periodOf(occurredAt),
+          period: await this.periodOfBranch(user.tenantId, doc.branchId, occurredAt),
           note: row.id,
           createdById: user.sub,
           approvedById: user.sub,
@@ -701,9 +758,15 @@ export class FinanceService {
         order: { branchId: { in: branchIds } },
         approvedAt: { gte: fromDt, lte: toDt },
       },
+      include: { order: true },
     });
     const gross = orders.reduce((s, o) => s + toNumber(o.subtotal), 0);
-    const deductions = orders.reduce((s, o) => s + toNumber(o.discountTotal), 0) + refunds.reduce((s, r) => s + toNumber(r.amount), 0);
+    const refundNet = refunds.reduce((s, r) => {
+      const grand = toNumber(r.order.grandTotal) || 1;
+      const base = toNumber(r.order.subtotal) - toNumber(r.order.discountTotal);
+      return s + Math.round((toNumber(r.amount) * base) / grand);
+    }, 0);
+    const deductions = orders.reduce((s, o) => s + toNumber(o.discountTotal), 0) + refundNet;
     const net = gross - deductions;
     const cogs = orders.reduce((s, o) => s + o.lines.reduce((ls, l) => ls + toNumber(l.costTotal), 0), 0);
     const lockedLabor = await this.prisma.payrollRun.findMany({
@@ -734,13 +797,13 @@ export class FinanceService {
     const signed = (e: (typeof entries)[number]) => {
       const amount = toNumber(e.amount);
       const sign = e.direction === 'OUT' ? 1 : -1;
-      return e.status === 'REVERSED' ? 0 : sign * amount;
+      return sign * amount;
     };
     const opex = entries
-      .filter((e) => e.category.pnlLine === 'OPEX')
-      .reduce((s, e) => s + Math.max(0, signed(e)), 0);
+      .filter((e) => e.category.pnlLine === 'OPEX' && e.source !== 'TRANSFER')
+      .reduce((s, e) => s + signed(e), 0);
     const other = entries
-      .filter((e) => e.category.pnlLine === 'OTHER')
+      .filter((e) => e.category.pnlLine === 'OTHER' && e.source !== 'TRANSFER')
       .reduce((s, e) => s + (e.direction === 'IN' ? toNumber(e.amount) : -toNumber(e.amount)), 0);
     const grossProfit = net - cogs;
     const afterPrime = grossProfit - labor;
@@ -765,6 +828,7 @@ export class FinanceService {
 
   async exportFile(user: AuthUser, type: string, from: string, to: string, format: 'csv' | 'excel', branchId?: string) {
     if (branchId) assertBranchAccess(user, branchId);
+    const ids = scopedBranchIds(user);
     let headers: string[] = [];
     let rows: unknown[][] = [];
     if (type === 'cashbook') {
@@ -781,7 +845,7 @@ export class FinanceService {
       const docs = await this.prisma.stockDoc.findMany({
         where: {
           tenantId: user.tenantId,
-          ...(branchId ? { branchId } : {}),
+          ...(branchId ? { branchId } : ids ? { branchId: { in: ids } } : {}),
           createdAt: { gte: new Date(`${from}T00:00:00.000Z`), lte: new Date(`${to}T23:59:59.999Z`) },
         },
         include: { lines: true },

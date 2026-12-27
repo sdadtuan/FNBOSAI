@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Post, Query, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Headers, Post, Query, Req, UseGuards } from '@nestjs/common';
 import { Request } from 'express';
 import { AuthService } from './auth.service';
 import { LoginDto, PinLoginDto, RegisterPosDeviceDto } from './dto';
@@ -37,8 +37,8 @@ export class AuthController {
   @Get('pin-context')
   pinContext(
     @Query('tenantCode') tenantCode: string,
-    @Query('deviceId') deviceId?: string,
-    @Query('deviceToken') deviceToken?: string,
+    @Headers('x-device-id') deviceId?: string,
+    @Headers('x-device-token') deviceToken?: string,
   ) {
     return this.auth.pinContext(tenantCode, deviceId, deviceToken);
   }

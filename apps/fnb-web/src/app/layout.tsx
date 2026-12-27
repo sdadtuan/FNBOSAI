@@ -1,5 +1,6 @@
 import type { Metadata } from 'next';
 import './globals.css';
+import { RegisterSw } from './register-sw';
 
 export const metadata: Metadata = {
   title: 'FNBOSAI',
@@ -17,7 +18,10 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
           rel="stylesheet"
         />
       </head>
-      <body>{children}</body>
+      <body>
+        <RegisterSw />
+        {children}
+      </body>
     </html>
   );
 }

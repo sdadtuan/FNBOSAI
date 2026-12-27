@@ -12,7 +12,16 @@ import {
   POS_SELL_ROLES,
 } from '../../common/types';
 import { InventoryService } from './inventory.service';
-import { CountDto, ReceiptDto, RecipeDto, WasteDto } from './dto';
+import {
+  CountDto,
+  PurchaseOrderDto,
+  ReceiptDto,
+  ReceivePurchaseOrderDto,
+  ReceiveTransferDto,
+  RecipeDto,
+  TransferDto,
+  WasteDto,
+} from './dto';
 
 @Controller('inventory')
 @UseGuards(JwtAuthGuard, TenantGuard, RolesGuard)
@@ -143,7 +152,7 @@ export class InventoryController {
   @Roles(...INVENTORY_WRITE_ROLES)
   createTransfer(
     @CurrentUser() user: AuthUser,
-    @Body() dto: { fromBranchId: string; toBranchId: string; lines: Array<{ ingredientId: string; qtyBase: number }> },
+    @Body() dto: TransferDto,
   ) {
     return this.inventory.createTransfer(user, dto);
   }
@@ -153,7 +162,7 @@ export class InventoryController {
   receiveTransfer(
     @CurrentUser() user: AuthUser,
     @Param('id') id: string,
-    @Body() dto: { lines: Array<{ ingredientId: string; qtyBase: number }> },
+    @Body() dto: ReceiveTransferDto,
   ) {
     return this.inventory.receiveTransfer(user, id, dto);
   }
@@ -168,19 +177,14 @@ export class InventoryController {
   @Roles(...INVENTORY_WRITE_ROLES)
   createPo(
     @CurrentUser() user: AuthUser,
-    @Body()
-    dto: {
-      branchId: string;
-      supplierId: string;
-      lines: Array<{ ingredientId: string; qty: number; unitName: string; unitCost: number }>;
-    },
+    @Body() dto: PurchaseOrderDto,
   ) {
     return this.inventory.createPurchaseOrder(user, dto);
   }
 
   @Post('purchase-orders/:id/receive')
   @Roles(...INVENTORY_WRITE_ROLES)
-  receivePo(@CurrentUser() user: AuthUser, @Param('id') id: string, @Body() dto: { unpaid?: boolean }) {
+  receivePo(@CurrentUser() user: AuthUser, @Param('id') id: string, @Body() dto: ReceivePurchaseOrderDto) {
     return this.inventory.receivePurchaseOrder(user, id, dto.unpaid !== false);
   }
 
