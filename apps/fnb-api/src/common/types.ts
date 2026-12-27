@@ -74,3 +74,17 @@ export const AUDIT_VIEW_ROLES: RoleCode[] = [
   'BRANCH_MANAGER',
   'ACCOUNTANT_HR',
 ];
+export const DEVICE_WRITE_ROLES: RoleCode[] = ['OWNER', 'CHAIN_MANAGER', 'BRANCH_MANAGER'];
+export const FINANCE_VIEW_ROLES: RoleCode[] = [
+  'OWNER',
+  'CHAIN_MANAGER',
+  'BRANCH_MANAGER',
+  'ACCOUNTANT_HR',
+];
+export const FINANCE_WRITE_ROLES: RoleCode[] = [
+  'OWNER',
+  'CHAIN_MANAGER',
+  'BRANCH_MANAGER',
+  'ACCOUNTANT_HR',
+];
+export const CHAIN_PNL_ROLES: RoleCode[] = ['OWNER', 'CHAIN_MANAGER', 'ACCOUNTANT_HR'];

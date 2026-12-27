@@ -16,6 +16,17 @@ type PinContext = {
   }[];
 };
 
+type DeviceCreds = { deviceId: string; deviceToken: string };
+
+function deviceKey(code: string, branchId: string) {
+  return `fnb_device_${code}_${branchId}`;
+}
+
+function readDevice(code: string, branchId: string): DeviceCreds | null {
+  const saved = localStorage.getItem(deviceKey(code, branchId));
+  return saved ? (JSON.parse(saved) as DeviceCreds) : null;
+}
+
 export default function PinPage() {
   const router = useRouter();
   const [tenantCode, setTenantCode] = useState('CAFE_ALPHA');
@@ -25,17 +36,14 @@ export default function PinPage() {
   const [pin, setPin] = useState('');
   const [msg, setMsg] = useState('');
   const [ok, setOk] = useState(false);
+  const [deviceId, setDeviceId] = useState('');
+  const [deviceToken, setDeviceToken] = useState('');
+  const [hasDevice, setHasDevice] = useState(false);
 
-  async function ensureDevice(code: string, nextBranchId: string) {
-    const key = `fnb_device_${code}_${nextBranchId}`;
-    const saved = localStorage.getItem(key);
-    if (saved) return JSON.parse(saved) as { deviceId: string; deviceToken: string };
-    const registered = await api<{ deviceId: string; deviceToken: string }>('/auth/pos-device', {
-      method: 'POST',
-      body: JSON.stringify({ tenantCode: code, branchId: nextBranchId, name: 'POS quầy' }),
-    });
-    localStorage.setItem(key, JSON.stringify(registered));
-    return registered;
+  function ensureDevice(code: string, nextBranchId: string): DeviceCreds {
+    const saved = readDevice(code, nextBranchId);
+    if (saved) return saved;
+    throw new Error('Thiết bị POS chưa được đăng ký. Chủ quán hoặc quản lý chi nhánh cần đăng ký tại màn hình Thiết bị POS.');
   }
 
   async function loadContext(code = tenantCode) {
@@ -44,14 +52,18 @@ export default function PinPage() {
       const base = await api<PinContext>(`/auth/pin-context?tenantCode=${encodeURIComponent(code)}`);
       const nextBranchId = branchId && base.branches.some((b) => b.id === branchId) ? branchId : base.branches[0]?.id ?? '';
       let data = base;
-      if (nextBranchId) {
-        const device = await ensureDevice(code, nextBranchId);
+      const saved = nextBranchId ? readDevice(code, nextBranchId) : null;
+      setHasDevice(Boolean(saved));
+      if (saved) {
+        setDeviceId(saved.deviceId);
+        setDeviceToken(saved.deviceToken);
         data = await api<PinContext>(
-          `/auth/pin-context?tenantCode=${encodeURIComponent(code)}&deviceId=${encodeURIComponent(device.deviceId)}&deviceToken=${encodeURIComponent(device.deviceToken)}`,
+          `/auth/pin-context?tenantCode=${encodeURIComponent(code)}&deviceId=${encodeURIComponent(saved.deviceId)}&deviceToken=${encodeURIComponent(saved.deviceToken)}`,
         );
       }
       setCtx(data);
       setBranchId(nextBranchId);
+      if (!saved) setMsg('Thiết bị này chưa được đăng ký. Dán mã thiết bị do quản lý cấp.');
     } catch (err) {
       setCtx(null);
       setMsg(err instanceof Error ? err.message : 'Không tải được thương hiệu');
@@ -77,10 +89,16 @@ export default function PinPage() {
   const locked = selected?.pinLockedUntil && new Date(selected.pinLockedUntil) > new Date();
 
   function press(n: string) {
-    if (locked) return;
+    if (locked || !hasDevice) return;
     if (n === 'C') return setPin('');
     if (n === '←') return setPin((p) => p.slice(0, -1));
     setPin((p) => (p.length >= 6 ? p : p + n));
+  }
+
+  async function saveDevice() {
+    if (!branchId || !deviceId || !deviceToken) return;
+    localStorage.setItem(deviceKey(tenantCode, branchId), JSON.stringify({ deviceId, deviceToken }));
+    await loadContext();
   }
 
   async function submit() {
@@ -88,7 +106,7 @@ export default function PinPage() {
     setMsg('');
     setOk(false);
     try {
-      const device = await ensureDevice(tenantCode, branchId);
+      const device = ensureDevice(tenantCode, branchId);
       const res = await api<{ accessToken: string; user: SessionUser }>('/auth/pin-login', {
         method: 'POST',
         body: JSON.stringify({
@@ -135,9 +153,15 @@ export default function PinPage() {
               setBranchId(next);
               void (async () => {
                 try {
-                  const device = await ensureDevice(tenantCode, next);
+                  const saved = readDevice(tenantCode, next);
+                  setHasDevice(Boolean(saved));
+                  if (!saved) {
+                    setCtx((prev) => (prev ? { ...prev, employees: [] } : prev));
+                    setMsg('Thiết bị này chưa được đăng ký. Dán mã thiết bị do quản lý cấp.');
+                    return;
+                  }
                   const data = await api<PinContext>(
-                    `/auth/pin-context?tenantCode=${encodeURIComponent(tenantCode)}&deviceId=${encodeURIComponent(device.deviceId)}&deviceToken=${encodeURIComponent(device.deviceToken)}`,
+                    `/auth/pin-context?tenantCode=${encodeURIComponent(tenantCode)}&deviceId=${encodeURIComponent(saved.deviceId)}&deviceToken=${encodeURIComponent(saved.deviceToken)}`,
                   );
                   setCtx(data);
                 } catch (err) {
@@ -150,7 +174,14 @@ export default function PinPage() {
               <option key={b.id} value={b.id}>{b.name}</option>
             ))}
           </select>
-          <select className="input" value={employeeId} onChange={(e) => setEmployeeId(e.target.value)}>
+          {!hasDevice && (
+            <div className="grid gap-2">
+              <input className="input" placeholder="Mã thiết bị" value={deviceId} onChange={(e) => setDeviceId(e.target.value)} />
+              <input className="input" placeholder="Token thiết bị" value={deviceToken} onChange={(e) => setDeviceToken(e.target.value)} />
+              <button className="btn" type="button" onClick={() => void saveDevice()}>Lưu thiết bị đã đăng ký</button>
+            </div>
+          )}
+          <select className="input" value={employeeId} onChange={(e) => setEmployeeId(e.target.value)} disabled={!hasDevice}>
             {staff.map((e) => (
               <option key={e.id} value={e.id}>{e.fullName} · {e.roleCode}</option>
             ))}
@@ -164,7 +195,7 @@ export default function PinPage() {
         <div className={`text-center font-extrabold min-h-6 mb-3 ${ok ? 'text-emerald-950 bg-white/80 rounded-xl py-1' : ''}`}>
           {locked ? 'PIN đang bị khoá. Nhờ quản lý mở khoá hoặc đợi hết 15 phút.' : msg}
         </div>
-        <div className={`grid grid-cols-3 gap-3 max-w-[290px] mx-auto ${locked ? 'opacity-45 pointer-events-none' : ''}`}>
+        <div className={`grid grid-cols-3 gap-3 max-w-[290px] mx-auto ${locked || !hasDevice ? 'opacity-45 pointer-events-none' : ''}`}>
           {['1', '2', '3', '4', '5', '6', '7', '8', '9', 'C', '0', '←'].map((n) => (
             <button
               key={n}

@@ -4,7 +4,7 @@ import { FormEvent, useEffect, useMemo, useState } from 'react';
 import { AdminShell } from '@/components/AdminShell';
 import { api } from '@/lib/api';
 
-type Tab = 'ingredients' | 'bom' | 'receipt' | 'count' | 'waste' | 'ledger' | 'stock';
+type Tab = 'ingredients' | 'bom' | 'receipt' | 'count' | 'waste' | 'ledger' | 'stock' | 'expiry';
 type Ingredient = {
   id: string;
   sku: string;
@@ -51,6 +51,7 @@ const TABS: { id: Tab; label: string; color: string }[] = [
   { id: 'waste', label: 'Hao hụt', color: '#FF6B4A' },
   { id: 'ledger', label: 'Thẻ kho', color: '#2563EB' },
   { id: 'stock', label: 'Tồn kho & cảnh báo', color: '#FF3D7F' },
+  { id: 'expiry', label: 'Hạn dùng & FIFO', color: '#EA580C' },
 ];
 
 export default function InventoryPage() {
@@ -74,6 +75,8 @@ export default function InventoryPage() {
   const [countQty, setCountQty] = useState<Record<string, number>>({});
   const [pendingCountId, setPendingCountId] = useState('');
   const [waste, setWaste] = useState({ ingredientId: '', qtyBase: 1, reason: '' });
+  const [expiring, setExpiring] = useState<{ id: string; qtyRemaining: number; expiryDate: string | null; ingredient: { name: string }; warehouse: { name: string } }[]>([]);
+  const [costing, setCosting] = useState<'WEIGHTED_AVG' | 'FIFO'>('WEIGHTED_AVG');
 
   const branchBalances = useMemo(
     () => balances.filter((b) => !branchId || b.warehouse.branchId === branchId),
@@ -103,6 +106,7 @@ export default function InventoryPage() {
       const wh = warehouseId || whs.find((w) => w.branchId === bid)?.id || whs[0]?.id || '';
       setWarehouseId(wh);
       if (wh) setLedger(await api<LedgerRow[]>(`/inventory/ledger?warehouseId=${wh}`));
+      setExpiring(await api(`/inventory/expiring?days=30${bid ? `&branchId=${bid}` : ''}`));
       if (!unitForm.ingredientId && ings[0]) setUnitForm((f) => ({ ...f, ingredientId: ings[0].id }));
       if (!bomForm.menuItemId && menu[0]) {
         setBomForm((f) => ({ ...f, menuItemId: menu[0].id, variantId: menu[0].variants[0]?.id || '' }));
@@ -362,6 +366,31 @@ export default function InventoryPage() {
             {low.map((b) => (
               <div key={b.id} className="badge b-warn mb-2">{b.ingredient.name} tại {b.warehouse.name}: {b.qtyBase}</div>
             ))}
+          </section>
+        </div>
+      )}
+
+      {tab === 'expiry' && (
+        <div className="grid gap-4" style={{ gridTemplateColumns: '1.2fr 0.8fr' }}>
+          <section className="card p-5">
+            <h2 className="text-xl font-extrabold mb-3">Lô sắp hết hạn (30 ngày)</h2>
+            {expiring.length === 0 && <p>Không có lô sắp hết hạn.</p>}
+            {expiring.map((lot) => (
+              <div key={lot.id} className="py-2 border-b" style={{ borderColor: 'var(--line)' }}>
+                {lot.warehouse.name} · {lot.ingredient.name}: {lot.qtyRemaining} · HSD {lot.expiryDate?.slice(0, 10) ?? '—'}
+              </div>
+            ))}
+          </section>
+          <section className="card p-5">
+            <h2 className="text-xl font-extrabold mb-3">Phương pháp giá vốn</h2>
+            <p className="mb-3">Mặc định bình quân gia quyền. FIFO dùng giá lô khi xuất kho.</p>
+            <select className="input mb-3" value={costing} onChange={(e) => setCosting(e.target.value as 'WEIGHTED_AVG' | 'FIFO')}>
+              <option value="WEIGHTED_AVG">Bình quân gia quyền</option>
+              <option value="FIFO">FIFO</option>
+            </select>
+            <button className="btn btn-primary" onClick={() => run(async () => {
+              await api('/inventory/costing-method', { method: 'PATCH', body: JSON.stringify({ method: costing }) });
+            }, 'Đã cập nhật phương pháp giá vốn')}>Lưu phương pháp</button>
           </section>
         </div>
       )}

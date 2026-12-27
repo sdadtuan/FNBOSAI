@@ -11,10 +11,32 @@ const NAV = [
   { href: '/admin/menu', label: 'Thực đơn', c1: '#FF6B4A', c2: '#FFB800' },
   { href: '/admin/options', label: 'Tuỳ chọn', c1: '#FF3D7F', c2: '#FF6B4A' },
   { href: '/admin/printers', label: 'Máy in', c1: '#2563EB', c2: '#06B6D4' },
+  { href: '/admin/devices', label: 'Thiết bị', c1: '#0F766E', c2: '#14B8A6' },
   { href: '/admin/inventory', label: 'Kho', c1: '#16A34A', c2: '#84CC16' },
+  { href: '/admin/finance/categories', label: 'Khoản mục', c1: '#7C3AED', c2: '#A78BFA' },
+  { href: '/admin/finance/cashbook', label: 'Thu–chi', c1: '#DB2777', c2: '#F472B6' },
+  { href: '/admin/finance/cash', label: 'Quỹ', c1: '#059669', c2: '#34D399' },
+  { href: '/admin/finance/fixed-costs', label: 'CP cố định', c1: '#D97706', c2: '#FBBF24' },
+  { href: '/admin/finance/suppliers', label: 'NCC', c1: '#2563EB', c2: '#60A5FA' },
+  { href: '/admin/finance/purchase-orders', label: 'Đơn mua', c1: '#4F46E5', c2: '#818CF8' },
+  { href: '/admin/finance/transfers', label: 'Chuyển kho', c1: '#0EA5E9', c2: '#22D3EE' },
+  { href: '/admin/finance/pnl', label: 'P&L', c1: '#E11D48', c2: '#FB7185' },
+  { href: '/admin/finance/periods', label: 'Khoá kỳ', c1: '#9333EA', c2: '#C084FC' },
+  { href: '/admin/finance/export', label: 'Xuất Excel', c1: '#15803D', c2: '#4ADE80' },
   { href: '/admin/reports', label: 'Báo cáo', c1: '#F59E0B', c2: '#EF4444' },
   { href: '/admin/audit', label: 'Audit', c1: '#6366F1', c2: '#06B6D4' },
 ];
+
+const FINANCE_HREFS = new Set([
+  '/admin/finance/categories',
+  '/admin/finance/cashbook',
+  '/admin/finance/cash',
+  '/admin/finance/fixed-costs',
+  '/admin/finance/suppliers',
+  '/admin/finance/pnl',
+  '/admin/finance/periods',
+  '/admin/finance/export',
+]);
 
 export function AdminShell({ children, title }: { children: React.ReactNode; title: string }) {
   const pathname = usePathname();
@@ -45,12 +67,14 @@ export function AdminShell({ children, title }: { children: React.ReactNode; tit
 
   return (
     <div className="min-h-screen grid" style={{ gridTemplateColumns: '108px 1fr' }}>
-      <aside className="sticky top-0 h-screen px-3 py-4 flex flex-col items-center gap-4 text-white" style={{ background: 'var(--dock)' }}>
+      <aside className="sticky top-0 h-screen px-3 py-4 flex flex-col items-center gap-4 text-white overflow-y-auto" style={{ background: 'var(--dock)' }}>
         <div className="w-[54px] h-[54px] rounded-[19px] grid place-items-center font-extrabold" style={{ background: 'var(--g-brand)' }}>F</div>
         <div className="text-[12px] font-extrabold tracking-wide">FNBOSAI</div>
         <nav className="flex flex-col gap-3 w-full items-center mt-2">
           {NAV.filter((item) => {
-            if (user.roleCode === 'CASHIER' && (item.href === '/admin/audit' || item.href === '/admin/reports')) return false;
+            if (user.roleCode === 'CASHIER' && (item.href === '/admin/audit' || item.href === '/admin/reports' || item.href === '/admin/devices' || FINANCE_HREFS.has(item.href) || item.href === '/admin/finance/purchase-orders' || item.href === '/admin/finance/transfers')) return false;
+            if (user.roleCode === 'BARISTA' && (FINANCE_HREFS.has(item.href) || item.href.startsWith('/admin/finance') || item.href === '/admin/devices')) return false;
+            if (user.roleCode === 'WAREHOUSE' && FINANCE_HREFS.has(item.href)) return false;
             return true;
           }).map((item) => {
             const active = pathname === item.href;

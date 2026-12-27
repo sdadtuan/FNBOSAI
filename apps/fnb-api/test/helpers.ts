@@ -45,3 +45,22 @@ export async function login(app: INestApplication, email: string, password = 'Ow
 export function prismaOf(app: INestApplication) {
   return app.get(PrismaService);
 }
+
+export async function registerPosDevice(
+  app: INestApplication,
+  branchId: string,
+  name = 'POS test',
+  email = 'owner@cafe-alpha.local',
+) {
+  const request = (await import('supertest')).default;
+  const token = (await login(app, email)).accessToken;
+  const res = await request(app.getHttpServer())
+    .post('/api/pos/devices')
+    .set({ Authorization: `Bearer ${token}` })
+    .send({ branchId, name })
+    .expect(201);
+  return {
+    deviceId: (res.body.deviceId || res.body.id) as string,
+    deviceToken: (res.body.deviceToken || res.body.token) as string,
+  };
+}

@@ -62,8 +62,12 @@
 
 **Nguyên tắc tách biệt:**
 
-- FNBOSAI **không** dùng chung code, database, port, biến môi trường hay tên miền với RNOSAI.
-- Không copy nguyên RNOSAI sang FNBOSAI; chỉ mượn có chọn lọc khung kỹ thuật (ví dụ `ops-desktop` làm nền cho Print Bridge, `mobile-shell` cho Mobile App ở Đợt 4).
+- FNBOSAI **không** dùng chung database, port, biến môi trường hay tên miền với RNOSAI. FNBOSAI chạy độc lập.
+- Từ **Bước 5 đến Bước 14**, trước khi viết mới bất kỳ chức năng nào, phải kiểm tra mã nguồn RNOSAI tại `/Users/quoctuan/Documents/CursorAI/RNOSAI`. Ưu tiên dùng lại code RNOSAI nếu có phần phù hợp; chỉ viết mới phần RNOSAI chưa có hoặc không phù hợp, và ghi rõ lý do.
+- Bước 5 ưu tiên kiểm tra `services/ptt-crm-api/src/finance` và các phần liên quan đến sổ quỹ, chi phí, xuất Excel.
+- Code được chuyển phải chỉnh theo kiến trúc đa tenant, phân quyền chi nhánh và giao diện Bento v2 của FNBOSAI. Loại bỏ dữ liệu nội bộ, secret và cấu hình riêng của PTT.
+- Chỉ đọc RNOSAI, không sửa RNOSAI. Không dùng chung database hay biến môi trường.
+- Cuối mỗi bước, báo cáo bảng gồm: chức năng, file nguồn RNOSAI, file đích FNBOSAI, phần đã chỉnh sửa, và các phần phải viết mới kèm lý do.
 - Mọi tích hợp với rs.pttads.vn đi qua API/Webhook có xác thực, không truy cập trực tiếp database của nhau.
 
 ### 1.4 Ba quyết định nền tảng đã chốt

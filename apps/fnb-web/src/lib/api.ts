@@ -68,3 +68,22 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
 export function vnd(n: number) {
   return new Intl.NumberFormat('vi-VN').format(n) + ' đ';
 }
+
+export async function downloadApi(path: string, filename: string) {
+  const token = getToken();
+  const res = await fetch(`${API}/api${path}`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    const message = Array.isArray(data.message) ? data.message.join(', ') : data.message;
+    throw new Error(message || 'Không xuất được file');
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}

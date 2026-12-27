@@ -117,6 +117,73 @@ export class InventoryController {
     return this.inventory.updatePostedDoc();
   }
 
+  @Get('expiring')
+  @Roles(...INVENTORY_VIEW_ROLES)
+  expiring(
+    @CurrentUser() user: AuthUser,
+    @Query('days') days?: string,
+    @Query('branchId') branchId?: string,
+  ) {
+    return this.inventory.expiring(user, days ? Number(days) : 14, branchId);
+  }
+
+  @Patch('costing-method')
+  @Roles(...INVENTORY_APPROVE_ROLES)
+  costing(@CurrentUser() user: AuthUser, @Body() dto: { method: 'WEIGHTED_AVG' | 'FIFO' }) {
+    return this.inventory.setCostingMethod(user, dto.method);
+  }
+
+  @Get('transfers')
+  @Roles(...INVENTORY_VIEW_ROLES)
+  transfers(@CurrentUser() user: AuthUser) {
+    return this.inventory.listTransfers(user);
+  }
+
+  @Post('transfers')
+  @Roles(...INVENTORY_WRITE_ROLES)
+  createTransfer(
+    @CurrentUser() user: AuthUser,
+    @Body() dto: { fromBranchId: string; toBranchId: string; lines: Array<{ ingredientId: string; qtyBase: number }> },
+  ) {
+    return this.inventory.createTransfer(user, dto);
+  }
+
+  @Post('transfers/:id/receive')
+  @Roles(...INVENTORY_WRITE_ROLES)
+  receiveTransfer(
+    @CurrentUser() user: AuthUser,
+    @Param('id') id: string,
+    @Body() dto: { lines: Array<{ ingredientId: string; qtyBase: number }> },
+  ) {
+    return this.inventory.receiveTransfer(user, id, dto);
+  }
+
+  @Get('purchase-orders')
+  @Roles(...INVENTORY_VIEW_ROLES)
+  purchaseOrders(@CurrentUser() user: AuthUser) {
+    return this.inventory.listPurchaseOrders(user);
+  }
+
+  @Post('purchase-orders')
+  @Roles(...INVENTORY_WRITE_ROLES)
+  createPo(
+    @CurrentUser() user: AuthUser,
+    @Body()
+    dto: {
+      branchId: string;
+      supplierId: string;
+      lines: Array<{ ingredientId: string; qty: number; unitName: string; unitCost: number }>;
+    },
+  ) {
+    return this.inventory.createPurchaseOrder(user, dto);
+  }
+
+  @Post('purchase-orders/:id/receive')
+  @Roles(...INVENTORY_WRITE_ROLES)
+  receivePo(@CurrentUser() user: AuthUser, @Param('id') id: string, @Body() dto: { unpaid?: boolean }) {
+    return this.inventory.receivePurchaseOrder(user, id, dto.unpaid !== false);
+  }
+
   @Post('simulate-fail-next')
   @Roles(...INVENTORY_WRITE_ROLES)
   simulateFail() {

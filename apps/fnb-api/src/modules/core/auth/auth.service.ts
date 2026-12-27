@@ -9,6 +9,7 @@ import * as bcrypt from 'bcrypt';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { AuthUser } from '../../../common/types';
+import { assertBranchAccess } from '../../../common/branch-scope';
 import { LoginDto, PinLoginDto, RegisterPosDeviceDto } from './dto';
 
 const PIN_MAX_FAILS = 5;
@@ -35,16 +36,18 @@ export class AuthService {
     });
   }
 
-  async registerPosDevice(dto: RegisterPosDeviceDto, ip?: string) {
+  async registerPosDevice(dto: RegisterPosDeviceDto, ip?: string, user?: AuthUser) {
     await this.assertRate(`ip:${ip || 'unknown'}:device`);
-    const tenant = await this.prisma.tenant.findUnique({ where: { code: dto.tenantCode } });
-    if (!tenant || tenant.status !== 'ACTIVE') {
+    if (!user) throw new UnauthorizedException('Cần đăng nhập để đăng ký thiết bị');
+    const tenant = await this.prisma.tenant.findUnique({ where: { id: user.tenantId } });
+    if (!tenant || tenant.status !== 'ACTIVE' || tenant.code !== dto.tenantCode) {
       throw new UnauthorizedException('Mã thương hiệu không hợp lệ');
     }
     const branch = await this.prisma.branch.findFirst({
       where: { id: dto.branchId, tenantId: tenant.id, status: 'ACTIVE' },
     });
     if (!branch) throw new UnauthorizedException('Chi nhánh không hợp lệ');
+    assertBranchAccess(user, branch.id);
     const token = randomBytes(24).toString('hex');
     const device = await this.prisma.device.create({
       data: {

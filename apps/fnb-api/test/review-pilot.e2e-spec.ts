@@ -1,7 +1,7 @@
 import { INestApplication } from '@nestjs/common';
 import { randomUUID } from 'crypto';
 import request from 'supertest';
-import { createApp, login, prismaOf } from './helpers';
+import { createApp, login, prismaOf, registerPosDevice } from './helpers';
 
 describe('Phase 1 pilot review regressions', () => {
   let app: INestApplication;
@@ -61,10 +61,7 @@ describe('Phase 1 pilot review regressions', () => {
     iceId = (await prisma.option.findFirstOrThrow({ where: { tenantId: alpha.id, name: 'Đá vừa', optionGroup: { name: 'Mức đá' } } })).id;
     toppingId = (await prisma.option.findFirstOrThrow({ where: { tenantId: alpha.id, name: 'Trân châu đen' } })).id;
     coffeeId = (await prisma.ingredient.findFirstOrThrow({ where: { tenantId: alpha.id, sku: 'CF-BOT' } })).id;
-    const registered = await request(app.getHttpServer())
-      .post('/api/auth/pos-device')
-      .send({ tenantCode: 'CAFE_ALPHA', branchId, name: 'POS test' });
-    device = registered.body;
+    device = await registerPosDevice(app, branchId, 'POS test');
   });
 
   afterAll(async () => {

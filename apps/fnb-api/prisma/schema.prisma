@@ -57,6 +57,7 @@ model Tenant {
   timezone  String       @default("Asia/Ho_Chi_Minh")
   currency  String       @default("VND")
   allowNegativeStock Boolean @default(true) @map("allow_negative_stock")
+  costingMethod CostingMethod @default(WEIGHTED_AVG) @map("costing_method")
   createdAt DateTime     @default(now()) @map("created_at")
   updatedAt DateTime     @updatedAt @map("updated_at")
 
@@ -103,6 +104,17 @@ model Tenant {
   stockLedgers         StockLedger[]
   stockThresholds      StockThreshold[]
   outboxEvents         OutboxEvent[]
+  financeCategories    FinanceCategory[]
+  cashAccounts         CashAccount[]
+  cashbookEntries      CashbookEntry[]
+  fixedCosts           FixedCost[]
+  suppliers            Supplier[]
+  purchaseOrders       PurchaseOrder[]
+  supplierPayables     SupplierPayable[]
+  accountingPeriods    AccountingPeriod[]
+  stockTransfers       StockTransfer[]
+  stockLots            StockLot[]
+  pnlSnapshots         PnlSnapshot[]
 
   @@map("tenants")
 }
@@ -135,6 +147,11 @@ model Branch {
   printTemplates   PrintTemplate[]
   warehouses       Warehouse[]
   stockDocs        StockDoc[]
+  cashAccounts     CashAccount[]
+  cashbookEntries  CashbookEntry[]
+  purchaseOrders   PurchaseOrder[]
+  transfersFrom    StockTransfer[] @relation("TransferFrom")
+  transfersTo      StockTransfer[] @relation("TransferTo")
 
   @@unique([tenantId, code])
   @@index([tenantId])
@@ -522,6 +539,66 @@ enum StockDocType {
   WASTE
   STOCKTAKE
   ADJUST
+  TRANSFER_OUT
+  TRANSFER_IN
+}
+
+enum CostingMethod {
+  WEIGHTED_AVG
+  FIFO
+}
+
+enum CashAccountType {
+  CASH
+  BANK
+  QR
+}
+
+enum CashbookDirection {
+  IN
+  OUT
+}
+
+enum CashbookStatus {
+  DRAFT
+  APPROVED
+  REVERSED
+}
+
+enum FinanceCategoryType {
+  INCOME
+  EXPENSE
+}
+
+enum PnlLineCode {
+  GROSS
+  DEDUCTION
+  COGS
+  LABOR
+  OPEX
+  OTHER
+}
+
+enum AllocationMethod {
+  REVENUE
+  FIXED_RATIO
+}
+
+enum PeriodStatus {
+  OPEN
+  CLOSED
+}
+
+enum TransferStatus {
+  IN_TRANSIT
+  RECEIVED
+}
+
+enum PurchaseOrderStatus {
+  DRAFT
+  ORDERED
+  RECEIVED
+  CANCELLED
 }
 
 enum StockDocStatus {
@@ -871,6 +948,9 @@ model Ingredient {
   countLines StockCountLine[]
   ledgers    StockLedger[]
   thresholds StockThreshold[]
+  lots       StockLot[]
+  poLines    PurchaseOrderLine[]
+  transferLines StockTransferLine[]
 
   @@unique([tenantId, sku])
   @@index([tenantId])
@@ -908,6 +988,7 @@ model Warehouse {
   counts     StockCount[]
   ledgers    StockLedger[]
   thresholds StockThreshold[]
+  lots       StockLot[]
 
   @@unique([tenantId, branchId, name])
   @@index([tenantId])
@@ -1119,4 +1200,276 @@ model OutboxEvent {
   @@index([tenantId])
   @@index([tenantId, status])
   @@map("outbox_events")
+}
+
+model FinanceCategory {
+  id        String              @id @default(uuid())
+  tenantId  String              @map("tenant_id")
+  parentId  String?             @map("parent_id")
+  name      String
+  type      FinanceCategoryType
+  pnlLine   PnlLineCode         @map("pnl_line")
+  isActive  Boolean             @default(true) @map("is_active")
+  createdAt DateTime            @default(now()) @map("created_at")
+  updatedAt DateTime            @updatedAt @map("updated_at")
+
+  tenant   Tenant            @relation(fields: [tenantId], references: [id])
+  parent   FinanceCategory?  @relation("CategoryTree", fields: [parentId], references: [id])
+  children FinanceCategory[] @relation("CategoryTree")
+  entries  CashbookEntry[]
+  fixedCosts FixedCost[]
+
+  @@index([tenantId])
+  @@map("finance_categories")
+}
+
+model CashAccount {
+  id        String          @id @default(uuid())
+  tenantId  String          @map("tenant_id")
+  branchId  String          @map("branch_id")
+  name      String
+  type      CashAccountType
+  balance   Decimal         @default(0) @db.Decimal(18, 2)
+  createdAt DateTime        @default(now()) @map("created_at")
+  updatedAt DateTime        @updatedAt @map("updated_at")
+
+  tenant  Tenant          @relation(fields: [tenantId], references: [id])
+  branch  Branch          @relation(fields: [branchId], references: [id])
+  entries CashbookEntry[]
+
+  @@unique([tenantId, branchId, type])
+  @@index([tenantId])
+  @@map("cash_accounts")
+}
+
+model CashbookEntry {
+  id             String            @id @default(uuid())
+  tenantId       String            @map("tenant_id")
+  branchId       String            @map("branch_id")
+  cashAccountId  String            @map("cash_account_id")
+  categoryId     String            @map("category_id")
+  direction      CashbookDirection
+  amount         Decimal           @db.Decimal(18, 2)
+  occurredAt     DateTime          @map("occurred_at")
+  status         CashbookStatus    @default(DRAFT)
+  note           String?
+  attachmentUrl  String?           @map("attachment_url")
+  source         String            @default("MANUAL")
+  period         String?
+  reversedById   String?           @map("reversed_by_id")
+  createdById    String            @map("created_by_id")
+  approvedById   String?           @map("approved_by_id")
+  createdAt      DateTime          @default(now()) @map("created_at")
+  updatedAt      DateTime          @updatedAt @map("updated_at")
+
+  tenant      Tenant          @relation(fields: [tenantId], references: [id])
+  branch      Branch          @relation(fields: [branchId], references: [id])
+  cashAccount CashAccount     @relation(fields: [cashAccountId], references: [id])
+  category    FinanceCategory @relation(fields: [categoryId], references: [id])
+
+  @@index([tenantId])
+  @@index([tenantId, branchId, occurredAt])
+  @@index([tenantId, period, source])
+  @@map("cashbook_entries")
+}
+
+model FixedCost {
+  id                String           @id @default(uuid())
+  tenantId          String           @map("tenant_id")
+  branchId          String?          @map("branch_id")
+  categoryId        String           @map("category_id")
+  name              String
+  amount            Decimal          @db.Decimal(18, 2)
+  frequency         String           @default("MONTHLY")
+  allocationMethod  AllocationMethod @map("allocation_method")
+  ratiosJson        Json?            @map("ratios_json")
+  startPeriod       String           @map("start_period")
+  endPeriod         String?          @map("end_period")
+  isActive          Boolean          @default(true) @map("is_active")
+  createdAt         DateTime         @default(now()) @map("created_at")
+  updatedAt         DateTime         @updatedAt @map("updated_at")
+
+  tenant   Tenant          @relation(fields: [tenantId], references: [id])
+  category FinanceCategory @relation(fields: [categoryId], references: [id])
+
+  @@index([tenantId])
+  @@map("fixed_costs")
+}
+
+model Supplier {
+  id        String   @id @default(uuid())
+  tenantId  String   @map("tenant_id")
+  name      String
+  phone     String?
+  isActive  Boolean  @default(true) @map("is_active")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  tenant         Tenant            @relation(fields: [tenantId], references: [id])
+  purchaseOrders PurchaseOrder[]
+  payables       SupplierPayable[]
+
+  @@index([tenantId])
+  @@map("suppliers")
+}
+
+model PurchaseOrder {
+  id         String              @id @default(uuid())
+  tenantId   String              @map("tenant_id")
+  branchId   String              @map("branch_id")
+  supplierId String              @map("supplier_id")
+  status     PurchaseOrderStatus @default(ORDERED)
+  expectedAt DateTime?           @map("expected_at")
+  createdAt  DateTime            @default(now()) @map("created_at")
+  updatedAt  DateTime            @updatedAt @map("updated_at")
+
+  tenant   Tenant              @relation(fields: [tenantId], references: [id])
+  branch   Branch              @relation(fields: [branchId], references: [id])
+  supplier Supplier            @relation(fields: [supplierId], references: [id])
+  lines    PurchaseOrderLine[]
+
+  @@index([tenantId])
+  @@map("purchase_orders")
+}
+
+model PurchaseOrderLine {
+  id              String  @id @default(uuid())
+  tenantId        String  @map("tenant_id")
+  purchaseOrderId String  @map("purchase_order_id")
+  ingredientId    String  @map("ingredient_id")
+  qty             Decimal @db.Decimal(18, 3)
+  unitName        String  @map("unit_name")
+  unitCost        Decimal @map("unit_cost") @db.Decimal(18, 4)
+
+  purchaseOrder PurchaseOrder @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
+  ingredient    Ingredient    @relation(fields: [ingredientId], references: [id])
+
+  @@index([tenantId])
+  @@map("purchase_order_lines")
+}
+
+model SupplierPayable {
+  id         String    @id @default(uuid())
+  tenantId   String    @map("tenant_id")
+  supplierId String    @map("supplier_id")
+  stockDocId String    @map("stock_doc_id")
+  amount     Decimal   @db.Decimal(18, 2)
+  paidAmount Decimal   @default(0) @map("paid_amount") @db.Decimal(18, 2)
+  dueDate    DateTime? @map("due_date")
+  createdAt  DateTime  @default(now()) @map("created_at")
+  updatedAt  DateTime  @updatedAt @map("updated_at")
+
+  tenant   Tenant           @relation(fields: [tenantId], references: [id])
+  supplier Supplier         @relation(fields: [supplierId], references: [id])
+  payments PayablePayment[]
+
+  @@index([tenantId])
+  @@map("supplier_payables")
+}
+
+model PayablePayment {
+  id         String   @id @default(uuid())
+  tenantId   String   @map("tenant_id")
+  payableId  String   @map("payable_id")
+  amount     Decimal  @db.Decimal(18, 2)
+  paidAt     DateTime @default(now()) @map("paid_at")
+  createdById String  @map("created_by_id")
+
+  payable SupplierPayable @relation(fields: [payableId], references: [id])
+
+  @@index([tenantId])
+  @@map("payable_payments")
+}
+
+model AccountingPeriod {
+  id        String       @id @default(uuid())
+  tenantId  String       @map("tenant_id")
+  period    String
+  status    PeriodStatus @default(OPEN)
+  closedBy  String?      @map("closed_by")
+  closedAt  DateTime?    @map("closed_at")
+  createdAt DateTime     @default(now()) @map("created_at")
+  updatedAt DateTime     @updatedAt @map("updated_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+
+  @@unique([tenantId, period])
+  @@index([tenantId])
+  @@map("accounting_periods")
+}
+
+model StockTransfer {
+  id               String         @id @default(uuid())
+  tenantId         String         @map("tenant_id")
+  fromBranchId     String         @map("from_branch_id")
+  toBranchId       String         @map("to_branch_id")
+  fromWarehouseId  String         @map("from_warehouse_id")
+  toWarehouseId    String         @map("to_warehouse_id")
+  status           TransferStatus @default(IN_TRANSIT)
+  outDocId         String?        @map("out_doc_id")
+  inDocId          String?        @map("in_doc_id")
+  createdById      String         @map("created_by_id")
+  createdAt        DateTime       @default(now()) @map("created_at")
+  updatedAt        DateTime       @updatedAt @map("updated_at")
+
+  tenant        Tenant              @relation(fields: [tenantId], references: [id])
+  fromBranch    Branch              @relation("TransferFrom", fields: [fromBranchId], references: [id])
+  toBranch      Branch              @relation("TransferTo", fields: [toBranchId], references: [id])
+  lines         StockTransferLine[]
+
+  @@index([tenantId])
+  @@map("stock_transfers")
+}
+
+model StockTransferLine {
+  id           String  @id @default(uuid())
+  tenantId     String  @map("tenant_id")
+  transferId   String  @map("transfer_id")
+  ingredientId String  @map("ingredient_id")
+  qtyBase      Decimal @map("qty_base") @db.Decimal(18, 3)
+  receivedQty  Decimal @default(0) @map("received_qty") @db.Decimal(18, 3)
+  unitCost     Decimal @default(0) @map("unit_cost") @db.Decimal(18, 4)
+
+  transfer   StockTransfer @relation(fields: [transferId], references: [id], onDelete: Cascade)
+  ingredient Ingredient    @relation(fields: [ingredientId], references: [id])
+
+  @@index([tenantId])
+  @@map("stock_transfer_lines")
+}
+
+model StockLot {
+  id           String    @id @default(uuid())
+  tenantId     String    @map("tenant_id")
+  warehouseId  String    @map("warehouse_id")
+  ingredientId String    @map("ingredient_id")
+  lotNo        String?   @map("lot_no")
+  expiryDate   DateTime? @map("expiry_date")
+  qtyRemaining Decimal   @map("qty_remaining") @db.Decimal(18, 3)
+  unitCost     Decimal   @map("unit_cost") @db.Decimal(18, 4)
+  receivedAt   DateTime  @default(now()) @map("received_at")
+  sourceDocId  String?   @map("source_doc_id")
+
+  tenant     Tenant     @relation(fields: [tenantId], references: [id])
+  warehouse  Warehouse  @relation(fields: [warehouseId], references: [id])
+  ingredient Ingredient @relation(fields: [ingredientId], references: [id])
+
+  @@index([tenantId])
+  @@index([tenantId, warehouseId, ingredientId, receivedAt])
+  @@map("stock_lots")
+}
+
+model PnlSnapshot {
+  id            String   @id @default(uuid())
+  tenantId      String   @map("tenant_id")
+  branchId      String?  @map("branch_id")
+  period        String
+  lineCode      String   @map("line_code")
+  amount        Decimal  @db.Decimal(18, 2)
+  isProvisional Boolean  @default(false) @map("is_provisional")
+  createdAt     DateTime @default(now()) @map("created_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+
+  @@index([tenantId, period])
+  @@map("pnl_snapshots")
 }

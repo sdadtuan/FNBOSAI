@@ -1,6 +1,6 @@
 import { INestApplication } from '@nestjs/common';
 import request from 'supertest';
-import { createApp, prismaOf } from './helpers';
+import { createApp, prismaOf, registerPosDevice } from './helpers';
 
 describe('PIN lock after 5 failed attempts', () => {
   let app: INestApplication;
@@ -21,10 +21,7 @@ describe('PIN lock after 5 failed attempts', () => {
       include: { employeeBranches: true },
     });
     const branchId = cashier.employeeBranches[0].branchId;
-    const registered = await request(app.getHttpServer())
-      .post('/api/auth/pos-device')
-      .send({ tenantCode: 'CAFE_ALPHA', branchId, name: 'PIN lock device' });
-    const device = registered.body as { deviceId: string; deviceToken: string };
+    const device = await registerPosDevice(app, branchId, 'PIN lock device');
 
     await prisma.employee.update({
       where: { id: cashier.id },

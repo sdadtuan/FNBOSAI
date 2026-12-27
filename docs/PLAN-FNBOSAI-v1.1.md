@@ -54,7 +54,7 @@
 | Repository | `sdadtuan/FNBOSAI` | Repo RNOSAI, repo PTTSHOP |
 | Cơ sở dữ liệu | PostgreSQL riêng: dev port host `5434`, production `fnb_prod` | `rnosaidb` (port 5433), `pttshop_prod` (port 5432) |
 | Dịch vụ & cổng | `fnb-api` port `4100`, `fnb-web` port `3201`, Print Bridge | `ptt-crm-api` và các dịch vụ RNOSAI (`rs.pttads.vn`), PTTSHOP (`pttshop.vn`) |
-| Mã nguồn | Dựng mới 100% trong FNBOSAI, không copy nguyên RNOSAI | Chỉ mượn có chọn lọc khung `ops-desktop` (Print Bridge) và `mobile-shell` (Mobile App, Đợt 4) |
+| Mã nguồn | Từ Bước 5 đến Bước 14: kiểm tra RNOSAI trước khi viết mới; ưu tiên tái sử dụng phần phù hợp, chỉnh theo đa tenant / phân quyền chi nhánh / Bento v2; chỉ viết mới phần RNOSAI chưa có hoặc không phù hợp và ghi rõ lý do. Chỉ đọc RNOSAI, không sửa RNOSAI. | Repo RNOSAI, repo PTTSHOP; không dùng chung database hay biến môi trường |
 | Tích hợp | Đợt 3: Webhook/API có xác thực qua `outbox_events` sang `rs.pttads.vn` (FN-2008) | Không truy cập trực tiếp database của nhau |
 
 ### 1.3 Phương pháp triển khai
