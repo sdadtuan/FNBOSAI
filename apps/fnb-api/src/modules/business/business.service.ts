@@ -12,6 +12,7 @@ import { FinanceService } from '../finance/finance.service';
 import { HrmService } from '../hrm/hrm.service';
 import { InventoryService } from '../inventory/inventory.service';
 import { EntitlementsService } from '../saas/entitlements.service';
+import { allocate } from '../pos/promotions/promotion-engine';
 import {
   classifyMenu,
   CUMULATIVE_METRICS,
@@ -41,6 +42,7 @@ type SalesSummary = {
 };
 
 type SaleLine = {
+  id: string;
   menuItemId: string;
   itemName: string;
   qty: number;
@@ -348,7 +350,13 @@ export class BusinessService {
     const { orders } = await this.loadSales(user.tenantId, branches, from, to);
     const byItem = new Map<string, MenuSales>();
     for (const order of orders) {
-      if (order.status !== 'PAID' && order.status !== 'REFUNDED') continue;
+      // Fully refunded bills (REFUNDED) sold nothing; partial refunds stay PAID and still count.
+      if (order.status !== 'PAID') continue;
+      const afterPromo = Object.fromEntries(
+        order.lines.map((l) => [l.id, Math.max(0, num(l.lineTotal) - num(l.discountAmount))]),
+      );
+      // The manual discount is order-level; spread it over lines by their value after promotions.
+      const manualShare = allocate(Math.round(num(order.manualDiscount)), afterPromo);
       for (const line of order.lines) {
         const row = byItem.get(line.menuItemId) ?? {
           menuItemId: line.menuItemId,
@@ -359,7 +367,7 @@ export class BusinessService {
           missingCost: false,
         };
         row.qty += line.qty;
-        row.revenue += num(line.lineTotal) - num(line.discountAmount);
+        row.revenue += afterPromo[line.id] - (manualShare[line.id] ?? 0);
         if (!order.stockPosted && line.bomSnapshot == null) row.missingCost = true;
         row.cost += num(line.costTotal);
         byItem.set(line.menuItemId, row);
@@ -367,7 +375,7 @@ export class BusinessService {
     }
     const result = classifyMenu([...byItem.values()]);
     const periodKey = `${from}~${to}`;
-    if (q.persist !== false) {
+    if (q.persist === true) {
       const branchId = q.branchId ?? null;
       await this.prisma.$transaction([
         this.prisma.menuEngineeringResult.deleteMany({ where: { tenantId: user.tenantId, branchId, periodKey } }),
@@ -397,7 +405,7 @@ export class BusinessService {
       to,
       branchId: q.branchId ?? null,
       methodology:
-        'Sản lượng = tổng số ly/món bán trên bill đã thanh toán. Biên lãi/món = (doanh thu dòng sau giảm giá − giá vốn BOM snapshot) ÷ sản lượng. Ngưỡng: trung bình sản lượng/món và biên lãi bình quân gia quyền theo sản lượng.',
+        'Sản lượng = tổng số ly/món bán trên bill đã thanh toán (bỏ bill đã hoàn toàn phần). Doanh thu ròng dòng = giá dòng − khuyến mãi phân bổ − giảm giá tay phân bổ theo giá trị dòng. Biên lãi/món = (doanh thu ròng − giá vốn BOM snapshot) ÷ sản lượng. Ngưỡng: trung bình sản lượng/món và biên lãi bình quân gia quyền theo sản lượng.',
       avgQty: result.avgQty,
       avgMargin: result.avgMargin,
       counts,

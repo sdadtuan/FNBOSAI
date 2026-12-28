@@ -22,14 +22,14 @@ export class SaasPolicyInterceptor implements NestInterceptor {
     const path = String(req.originalUrl || req.url || '').split('?')[0];
     if (!user?.tenantId || path.startsWith('/api/super-admin')) return next.handle();
 
-    return from(this.check(user.tenantId, req.method, path)).pipe(switchMap(() => next.handle()));
+    return from(this.check(user.tenantId, req.method, path, req.query)).pipe(switchMap(() => next.handle()));
   }
 
-  private async check(tenantId: string, method: string, path: string) {
+  private async check(tenantId: string, method: string, path: string, query?: Record<string, unknown>) {
     const ent = await this.entitlements.forTenant(tenantId);
     if (ent.isPlatform) return;
     if (ent.tenantStatus !== 'ACTIVE') throw tenantLocked();
-    const feature = featureForPath(path);
+    const feature = featureForPath(path, query);
     if (feature && !ent.features[feature]) throw featureDisabled(feature);
     if (
       ent.readOnly &&

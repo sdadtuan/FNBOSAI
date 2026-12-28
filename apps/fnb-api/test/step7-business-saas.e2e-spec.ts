@@ -174,6 +174,11 @@ describe('Step 7 — business KPI, promotions, Super Admin SaaS (DoD)', () => {
     expect(q).toEqual({ 'Ngôi sao': 'STAR', 'Bò sữa': 'PLOWHORSE', 'Dấu hỏi': 'PUZZLE', 'Nên bỏ': 'DOG' });
     expect(res.body.counts).toEqual({ STAR: 1, PLOWHORSE: 1, PUZZLE: 1, DOG: 1 });
     for (const i of res.body.items) expect(i.suggestion.length).toBeGreaterThan(10);
+    expect(await prisma.menuEngineeringResult.count({ where: { tenantId: t.id } })).toBe(0);
+    await http()
+      .post(`/api/business/menu-engineering/snapshot?from=${today}&to=${today}`)
+      .set(auth(t.token))
+      .expect(201);
     expect(await prisma.menuEngineeringResult.count({ where: { tenantId: t.id } })).toBe(4);
 
     const bill = await http().get(`/api/business/bill-structure?from=${today}&to=${today}`).set(auth(t.token)).expect(200);

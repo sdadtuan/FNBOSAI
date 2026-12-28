@@ -5,6 +5,7 @@ import { assertBranchAccess, scopedBranchIds } from '../../common/branch-scope';
 import { toNumber } from '../../common/money';
 import { addDays, businessDate, zonedParts } from '../../common/business-day';
 import { toCsv, toExcelXml } from '../../common/export-safe';
+import { EntitlementsService } from '../saas/entitlements.service';
 
 export const REVENUE_METHOD =
   'Doanh thu = tổng grandTotal của bill đã thanh toán (PAID hoặc đã hoàn) theo ngày thanh toán, trừ từng khoản hoàn theo ngày duyệt hoàn. Mỗi khoản hoàn chỉ trừ một lần. Bill VOIDED không tính. grandTotal đã gồm VAT và đã trừ giảm giá. Ngày theo timezone và giờ cắt ngày kinh doanh của chi nhánh.';
@@ -18,7 +19,10 @@ type RangeQuery = {
 
 @Injectable()
 export class ReportsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly entitlements: EntitlementsService,
+  ) {}
 
   private branchFilter(user: AuthUser, branchId?: string) {
     if (branchId) assertBranchAccess(user, branchId);
@@ -341,12 +345,13 @@ export class ReportsService {
   }
 
   async dashboard(user: AuthUser, query: RangeQuery) {
+    const { features } = await this.entitlements.forTenant(user.tenantId);
     const [revenueHour, revenueDay, items, inventory, cash] = await Promise.all([
       this.revenue(user, { ...query, groupBy: 'hour' }),
       this.revenue(user, { ...query, groupBy: 'day' }),
       this.items(user, query),
-      this.inventory(user, query),
-      this.cash(user, query),
+      features.INVENTORY ? this.inventory(user, query) : null,
+      features.FINANCE ? this.cash(user, query) : null,
     ]);
     const topItems = (items as { items: { itemName: string; qty: number; revenue: number; foodCostPct: number | null }[] }).items.slice(0, 5);
     const foodRows = (items as { items: { foodCostPct: number | null; missingCost: boolean }[] }).items.filter(
@@ -361,6 +366,7 @@ export class ReportsService {
       foodCostPct,
       inventory,
       cash,
+      modules: { inventory: features.INVENTORY, cash: features.FINANCE },
     });
   }
 

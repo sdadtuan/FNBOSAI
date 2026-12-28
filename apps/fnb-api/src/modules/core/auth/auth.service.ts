@@ -12,6 +12,7 @@ import { AuditService } from '../audit/audit.service';
 import { AuthUser } from '../../../common/types';
 import { assertBranchAccess } from '../../../common/branch-scope';
 import { LoginDto, PinLoginDto, RegisterPosDeviceDto } from './dto';
+import { EntitlementsService } from '../../saas/entitlements.service';
 
 const PIN_MAX_FAILS = 5;
 const PIN_LOCK_MINUTES = 15;
@@ -25,6 +26,7 @@ export class AuthService {
     private readonly prisma: PrismaService,
     private readonly jwt: JwtService,
     private readonly audit: AuditService,
+    private readonly entitlements: EntitlementsService,
   ) {}
 
   private sign(user: AuthUser, tokenVersion: number) {
@@ -50,14 +52,24 @@ export class AuthService {
     if (!branch) throw new UnauthorizedException('Chi nhánh không hợp lệ');
     assertBranchAccess(user, branch.id);
     const token = randomBytes(24).toString('hex');
-    const device = await this.prisma.device.create({
-      data: {
-        tenantId: tenant.id,
-        branchId: branch.id,
-        name: dto.name,
-        type: 'POS',
-        tokenHash: createHash('sha256').update(token).digest('hex'),
-      },
+    const device = await this.entitlements.withinLimit(tenant.id, 'POS_DEVICE', (tx) =>
+      tx.device.create({
+        data: {
+          tenantId: tenant.id,
+          branchId: branch.id,
+          name: dto.name,
+          type: 'POS',
+          tokenHash: createHash('sha256').update(token).digest('hex'),
+        },
+      }),
+    );
+    await this.audit.append({
+      tenantId: tenant.id,
+      branchId: branch.id,
+      actorId: user.sub,
+      action: 'POS_DEVICE_REGISTER',
+      entityType: 'Device',
+      entityId: device.id,
     });
     return { deviceId: device.id, deviceToken: token };
   }

@@ -1,8 +1,8 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
-import { AdminShell } from '@/components/AdminShell';
-import { api, downloadApi, vnd } from '@/lib/api';
+import { AdminShell, useSaas } from '@/components/AdminShell';
+import { api, downloadApi, getUser, vnd } from '@/lib/api';
 import { monthStart, vnToday } from '@/lib/period';
 
 type Branch = { id: string; name: string; status: string };
@@ -45,7 +45,22 @@ export default function MenuEngineeringPage() {
   const [branches, setBranches] = useState<Branch[]>([]);
   const [data, setData] = useState<MeReport | null>(null);
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const saas = useSaas();
+  const canSnapshot = ['OWNER', 'CHAIN_MANAGER'].includes(getUser()?.roleCode ?? '') && !saas?.readOnly;
   const qs = `from=${from}&to=${to}${branchId ? `&branchId=${branchId}` : ''}`;
+
+  async function snapshot() {
+    setError('');
+    setNotice('');
+    try {
+      const saved = await api<MeReport>(`/business/menu-engineering/snapshot?${qs}`, { method: 'POST' });
+      setData(saved);
+      setNotice(`Đã lưu kết quả kỳ ${saved.from} → ${saved.to}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Không lưu được kết quả');
+    }
+  }
 
   const load = useCallback(async () => {
     setError('');
@@ -71,8 +86,10 @@ export default function MenuEngineeringPage() {
           {branches.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
         </select>
         <button className="btn" onClick={() => downloadApi(`/business/export?type=menu-engineering&format=xlsx&${qs}`, `menu-engineering-${from}-${to}.xlsx`).catch((e) => setError(e.message))}>Xuất Excel</button>
+        {canSnapshot && <button className="btn" onClick={() => void snapshot()}>Lưu kết quả kỳ</button>}
       </div>
       {error && <div className="badge b-danger mb-3">{error}</div>}
+      {notice && <div className="badge b-ok mb-3">{notice}</div>}
       {data && (
         <>
           <div className="flex flex-wrap gap-2 mb-4">

@@ -31,10 +31,20 @@ const ROUTE_FEATURES: Array<[RegExp, FeatureCode]> = [
   [/^\/api\/business\/(?!dashboard(\/|$))/, 'BUSINESS'],
   [/^\/api\/(promotions|vouchers|combos)(\/|$)/, 'PROMOTIONS'],
   [/^\/api\/pos\/orders\/[^/]+\/(voucher|combos)(\/|$)/, 'PROMOTIONS'],
+  [/^\/api\/pos\/branches\/[^/]+\/stock-warnings(\/|$)/, 'INVENTORY'],
+  [/^\/api\/reports\/inventory(\/|$)/, 'INVENTORY'],
+  [/^\/api\/reports\/cash(\/|$)/, 'FINANCE'],
   [/^\/api\/ai-agent(\/|$)/, 'AI_AGENT'],
 ];
 
-export function featureForPath(path: string): FeatureCode | null {
+/** `/reports/export` serves several modules; the module follows its `type` query. */
+const EXPORT_TYPE_FEATURES: Record<string, FeatureCode> = { inventory: 'INVENTORY', cash: 'FINANCE' };
+
+export function featureForPath(path: string, query?: Record<string, unknown>): FeatureCode | null {
+  if (/^\/api\/reports\/export\/?$/.test(path)) {
+    const type = query?.type;
+    return typeof type === 'string' ? EXPORT_TYPE_FEATURES[type] ?? null : null;
+  }
   for (const [pattern, feature] of ROUTE_FEATURES) {
     if (pattern.test(path)) return feature;
   }

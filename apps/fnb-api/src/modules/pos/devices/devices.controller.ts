@@ -36,17 +36,18 @@ export class DevicesController {
   @Post()
   async register(@CurrentUser() user: AuthUser, @Body() dto: RegisterDeviceDto) {
     assertBranchAccess(user, dto.branchId);
-    await this.entitlements.assertCanAdd(user.tenantId, 'POS_DEVICE');
     const token = randomBytes(24).toString('hex');
-    const device = await this.prisma.device.create({
-      data: {
-        tenantId: user.tenantId,
-        branchId: dto.branchId,
-        name: dto.name,
-        type: 'POS',
-        tokenHash: createHash('sha256').update(token).digest('hex'),
-      },
-    });
+    const device = await this.entitlements.withinLimit(user.tenantId, 'POS_DEVICE', (tx) =>
+      tx.device.create({
+        data: {
+          tenantId: user.tenantId,
+          branchId: dto.branchId,
+          name: dto.name,
+          type: 'POS',
+          tokenHash: createHash('sha256').update(token).digest('hex'),
+        },
+      }),
+    );
     await this.audit.append({
       tenantId: user.tenantId,
       branchId: dto.branchId,

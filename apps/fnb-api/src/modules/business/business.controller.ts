@@ -58,6 +58,13 @@ export class BusinessController {
     return this.business.menuEngineering(user, { branchId: q.branchId, from: q.from, to: q.to });
   }
 
+  /** Stores the period's classification; a write, so read-only subscriptions are refused (BR-21). */
+  @Post('menu-engineering/snapshot')
+  @Roles(...KPI_WRITE_ROLES)
+  snapshotMenuEngineering(@CurrentUser() user: AuthUser, @Query() q: RangeQuery) {
+    return this.business.menuEngineering(user, { branchId: q.branchId, from: q.from, to: q.to, persist: true });
+  }
+
   @Get('bill-structure')
   billStructure(@CurrentUser() user: AuthUser, @Query() q: RangeQuery) {
     return this.business.billStructure(user, { branchId: q.branchId, from: q.from, to: q.to });

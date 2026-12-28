@@ -2,15 +2,31 @@
 
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
-import { createContext, useContext, useEffect, useState } from 'react';
+import { useEffect, useState, useSyncExternalStore } from 'react';
 import { api, clearSession, getUser, SessionUser } from '@/lib/api';
 import { homePath, isHrefEnabled, SaasMe, subscriptionBanner } from '@/lib/entitlements';
 
-const SaasContext = createContext<SaasMe | null>(null);
+// A module store rather than context: pages render <AdminShell> as a child, so they sit outside any provider it renders.
+let saasState: SaasMe | null = null;
+const saasListeners = new Set<() => void>();
+
+function publishSaas(next: SaasMe | null) {
+  saasState = next;
+  saasListeners.forEach((listener) => listener());
+}
 
 /** Subscription/entitlement state of the current tenant (null until loaded). */
 export function useSaas() {
-  return useContext(SaasContext);
+  return useSyncExternalStore(
+    (listener) => {
+      saasListeners.add(listener);
+      return () => {
+        saasListeners.delete(listener);
+      };
+    },
+    () => saasState,
+    () => null,
+  );
 }
 
 const NAV = [
@@ -93,7 +109,15 @@ export function AdminShell({ children, title }: { children: React.ReactNode; tit
       return;
     }
     setUser(u);
-    api<SaasMe>('/saas/me').then(setSaas).catch(() => setSaas(null));
+    api<SaasMe>('/saas/me')
+      .then((me) => {
+        setSaas(me);
+        publishSaas(me);
+      })
+      .catch(() => {
+        setSaas(null);
+        publishSaas(null);
+      });
     const theme = localStorage.getItem('fnb_theme') === 'dark';
     setDark(theme);
     document.documentElement.setAttribute('data-theme', theme ? 'dark' : 'light');
@@ -110,7 +134,6 @@ export function AdminShell({ children, title }: { children: React.ReactNode; tit
   const banner = subscriptionBanner(saas);
 
   return (
-    <SaasContext.Provider value={saas}>
     <div className="min-h-screen grid" style={{ gridTemplateColumns: '108px 1fr' }}>
       <aside className="sticky top-0 h-screen px-3 py-4 flex flex-col items-center gap-4 text-white overflow-y-auto" style={{ background: 'var(--dock)' }}>
         <div className="w-[54px] h-[54px] rounded-[19px] grid place-items-center font-extrabold" style={{ background: 'var(--g-brand)' }}>F</div>
@@ -164,6 +187,5 @@ export function AdminShell({ children, title }: { children: React.ReactNode; tit
         </main>
       </div>
     </div>
-    </SaasContext.Provider>
   );
 }

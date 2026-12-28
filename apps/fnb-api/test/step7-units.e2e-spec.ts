@@ -127,6 +127,7 @@ describe('Step 7 pure logic', () => {
     expect(subscriptionState({ ...base, endAt: new Date('2027-01-01') }, now)).toBe('ACTIVE');
     expect(subscriptionState({ ...base, endAt: new Date('2026-12-25') }, now)).toBe('GRACE');
     expect(subscriptionState({ ...base, endAt: new Date('2026-12-01') }, now)).toBe('READ_ONLY');
+    expect(subscriptionState({ ...base, status: 'CANCELLED', endAt: new Date('2027-06-01') }, now)).toBe('READ_ONLY');
     expect(annualValue({ billingCycle: 'MONTHLY', price: 699000 })).toBe(8388000);
     expect(annualValue({ billingCycle: 'YEARLY', price: 6990000 })).toBe(6990000);
     expect(featureForPath('/api/hrm/profiles')).toBe('HRM');
@@ -134,6 +135,13 @@ describe('Step 7 pure logic', () => {
     expect(featureForPath('/api/pos/orders/abc/pay')).toBeNull();
     expect(featureForPath('/api/business/kpi')).toBe('BUSINESS');
     expect(featureForPath('/api/business/dashboard')).toBeNull();
+    expect(featureForPath('/api/reports/inventory')).toBe('INVENTORY');
+    expect(featureForPath('/api/reports/cash')).toBe('FINANCE');
+    expect(featureForPath('/api/reports/revenue')).toBeNull();
+    expect(featureForPath('/api/reports/export', { type: 'inventory' })).toBe('INVENTORY');
+    expect(featureForPath('/api/reports/export', { type: 'cash' })).toBe('FINANCE');
+    expect(featureForPath('/api/reports/export', { type: 'revenue' })).toBeNull();
+    expect(featureForPath('/api/pos/branches/b1/stock-warnings')).toBe('INVENTORY');
   });
 
   it('menu CSV validation reports row errors and blocks partial imports', () => {

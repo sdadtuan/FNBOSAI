@@ -254,10 +254,18 @@ export class OrdersService {
 
   async update(user: AuthUser, id: string, dto: UpdateOrderDto) {
     const order = await this.requireMutable(user, id);
-    await this.prisma.order.update({
-      where: { id: order.id },
-      data: { orderType: dto.orderType },
-    });
+    if (dto.orderType && dto.orderType !== order.orderType) {
+      await this.prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT id FROM orders WHERE id = ${id} AND tenant_id = ${user.tenantId} FOR UPDATE`;
+        const locked = await tx.order.findFirst({ where: { id, tenantId: user.tenantId } });
+        if (!locked || (locked.status !== 'OPEN' && locked.status !== 'HELD')) {
+          throw new BadRequestException('Bill đã thanh toán không được sửa');
+        }
+        await tx.order.update({ where: { id: order.id }, data: { orderType: dto.orderType } });
+        // Promotions can be scoped by order type, so the totals must follow the new type.
+        await this.recalcLocked(tx, user.tenantId, id);
+      });
+    }
     return this.get(user, id);
   }
 
@@ -601,26 +609,10 @@ export class OrdersService {
     if (!opts?.fromSync) {
       await assertPeriodOpenForBranch(this.prisma, user.tenantId, order.branchId, occurredAt);
     }
-    await this.recalc(user.tenantId, id);
-    const fresh = await this.get(user, id);
-    if (!fresh.lines.length) throw new BadRequestException('Đơn chưa có món');
-    if (opts?.fromSync && toNumber(fresh.grandTotal) <= 0) {
-      throw new BadRequestException('Đơn đồng bộ chưa có tổng tiền hợp lệ');
-    }
-    this.assertDiscountAtPay(user, fresh);
-
-    const grandTotal = toNumber(fresh.grandTotal);
     const offline = Boolean(opts?.fromSync);
     const collected = dto.payments.reduce((s, p) => s + p.amount, 0);
-    const mismatch =
-      dto.clientGrandTotal != null && Math.round(dto.clientGrandTotal) !== grandTotal;
-    if (offline && mismatch) {
-      this.assertPayments(dto.payments, collected, true);
-    } else {
-      this.assertPayments(dto.payments, grandTotal, offline);
-    }
 
-    const paid = await this.prisma.$transaction(async (tx) => {
+    const outcome = await this.prisma.$transaction(async (tx) => {
       const again = await tx.idempotencyKey.findFirst({
         where: { tenantId: user.tenantId, endpoint: 'POST /pos/orders/:id/pay', key: dto.idempotencyKey },
       });
@@ -628,7 +620,7 @@ export class OrdersService {
         if (again.requestHash !== requestHash) {
           throw new ConflictException('Idempotency key đã dùng cho nội dung khác');
         }
-        return again.responseJson;
+        return { replay: true as const, result: again.responseJson };
       }
 
       await tx.$queryRaw`SELECT id FROM shifts WHERE id = ${order.shiftId} AND tenant_id = ${user.tenantId} FOR UPDATE`;
@@ -637,16 +629,35 @@ export class OrdersService {
         throw new BadRequestException('Ca đã khoá');
       }
       await tx.$queryRaw`SELECT id FROM orders WHERE id = ${id} AND tenant_id = ${user.tenantId} FOR UPDATE`;
-      const locked = await tx.order.findFirst({
-        where: { id, tenantId: user.tenantId },
-      });
-      if (!locked) throw new NotFoundException('Không tìm thấy đơn');
-      if (locked.status === 'PAID') {
-        return this.get(user, id);
+      const current = await tx.order.findFirst({ where: { id, tenantId: user.tenantId } });
+      if (!current) throw new NotFoundException('Không tìm thấy đơn');
+      if (current.status === 'PAID') {
+        return { replay: true as const, result: await tx.order.findFirst({ where: { id, tenantId: user.tenantId }, include: this.include }) };
       }
-      if (locked.status !== 'OPEN') {
+      if (current.status !== 'OPEN') {
         throw new BadRequestException('Chỉ thanh toán đơn đang mở');
       }
+
+      // Totals, the payment check and voucher usage are all decided under the order row lock,
+      // so a concurrent line edit either lands before (and changes grandTotal) or waits and sees PAID.
+      await this.recalcLocked(tx, user.tenantId, id);
+      const locked = await tx.order.findFirstOrThrow({
+        where: { id, tenantId: user.tenantId },
+        include: { lines: { select: { id: true } } },
+      });
+      if (!locked.lines.length) throw new BadRequestException('Đơn chưa có món');
+      if (offline && toNumber(locked.grandTotal) <= 0) {
+        throw new BadRequestException('Đơn đồng bộ chưa có tổng tiền hợp lệ');
+      }
+      this.assertDiscountAtPay(user, locked);
+      const grandTotal = toNumber(locked.grandTotal);
+      const mismatch = dto.clientGrandTotal != null && Math.round(dto.clientGrandTotal) !== grandTotal;
+      if (offline && mismatch) {
+        this.assertPayments(dto.payments, collected, true);
+      } else {
+        this.assertPayments(dto.payments, grandTotal, offline);
+      }
+
       if (locked.voucherId) {
         await tx.$queryRaw`SELECT id FROM vouchers WHERE id = ${locked.voucherId} AND tenant_id = ${user.tenantId} FOR UPDATE`;
         const voucher = await tx.voucher.findFirst({
@@ -718,8 +729,10 @@ export class OrdersService {
           expiresAt: new Date(Date.now() + 7 * 24 * 3600 * 1000),
         },
       });
-      return result;
+      return { replay: false as const, result, grandTotal, mismatch };
     });
+    if (outcome.replay) return this.hideCost(user, outcome.result);
+    const { result: paid, grandTotal, mismatch } = outcome;
 
     try {
       await this.outbox.processPending();
@@ -923,6 +936,13 @@ export class OrdersService {
         where: { tenantId: user.tenantId, orderId: id },
         data: { prepStatus: dto.prepStatus },
       });
+      if (dto.type === 'VOID' && locked.voucherId) {
+        // Conditional decrement: the counter never goes below zero.
+        await tx.voucher.updateMany({
+          where: { id: locked.voucherId, tenantId: user.tenantId, usedCount: { gt: 0 } },
+          data: { usedCount: { decrement: 1 } },
+        });
+      }
       const cashPaid = order.payments.some((p) => p.method === 'CASH');
       if (cashPaid) {
         await tx.cashMovement.create({

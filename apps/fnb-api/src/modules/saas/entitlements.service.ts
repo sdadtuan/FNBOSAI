@@ -1,4 +1,5 @@
 import { ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import {
   ALWAYS_ON,
@@ -121,16 +122,28 @@ export class EntitlementsService {
     return (await this.forTenant(tenantId)).features[feature];
   }
 
+  /**
+   * BR-21: runs `create` in one transaction with the limit check, serialized per tenant by an
+   * advisory lock, so parallel requests cannot all pass the count and exceed the plan.
+   */
+  async withinLimit<T>(tenantId: string, kind: LimitKind, create: (tx: Prisma.TransactionClient) => Promise<T>) {
+    return this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`saas-limit:${tenantId}`}))`;
+      await this.assertCanAdd(tenantId, kind, tx);
+      return create(tx);
+    });
+  }
+
   /** BR-21: plan limits are enforced server-side with an upgrade hint. */
-  async assertCanAdd(tenantId: string, kind: LimitKind) {
+  async assertCanAdd(tenantId: string, kind: LimitKind, db: Prisma.TransactionClient = this.prisma) {
     const ent = await this.forTenant(tenantId);
     if (!ent.plan) return;
     const limit = kind === 'BRANCH' ? ent.plan.maxBranches : ent.plan.maxPosDevices;
     if (limit === null || limit === undefined) return;
     const current =
       kind === 'BRANCH'
-        ? await this.prisma.branch.count({ where: { tenantId, status: 'ACTIVE' } })
-        : await this.prisma.device.count({ where: { tenantId, type: 'POS', isActive: true } });
+        ? await db.branch.count({ where: { tenantId, status: 'ACTIVE' } })
+        : await db.device.count({ where: { tenantId, type: 'POS', isActive: true } });
     if (current < limit) return;
 
     const plans = await this.prisma.saasPlan.findMany({

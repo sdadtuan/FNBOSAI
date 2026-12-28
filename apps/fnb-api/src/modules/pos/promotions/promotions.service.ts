@@ -433,6 +433,11 @@ export class PromotionsService {
 
   async updateCombo(user: AuthUser, id: string, dto: UpdateComboDto) {
     const before = await this.ensureCombo(user.tenantId, id);
+    if (dto.branchIds?.length) {
+      const ids = [...new Set(dto.branchIds)];
+      const count = await this.prisma.branch.count({ where: { tenantId: user.tenantId, id: { in: ids } } });
+      if (count !== ids.length) throw new BadRequestException('Chi nhánh không thuộc tenant');
+    }
     const combo = await this.prisma.combo.update({
       where: { id },
       data: {

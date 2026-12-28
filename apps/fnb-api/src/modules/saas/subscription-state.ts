@@ -13,6 +13,8 @@ export function subscriptionState(
   now = new Date(),
 ): SubscriptionState {
   if (!sub) return 'UNMANAGED';
+  // A cancelled contract is never in service, even before its paid period would have ended.
+  if (sub.status === 'CANCELLED') return 'READ_ONLY';
   if (now <= sub.endAt) return sub.status === 'TRIAL' ? 'TRIAL' : 'ACTIVE';
   if (now <= graceEndsAt(sub.endAt, sub.graceDays)) return 'GRACE';
   return 'READ_ONLY';

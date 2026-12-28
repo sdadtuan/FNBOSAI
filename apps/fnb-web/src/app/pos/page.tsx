@@ -194,9 +194,10 @@ export default function PosPage() {
             if (ticketBody.ticket) localStorage.setItem(`fnb_print_ticket_${branchId}`, ticketBody.ticket);
           }
         }
+        // Stock warnings belong to the INVENTORY module; selling must keep working when it is off.
         const warns = await api<{ name: string; qtyBase: number; minQty: number }[]>(
           `/pos/branches/${branchId}/stock-warnings`,
-        );
+        ).catch(() => []);
         setStockWarn(warns);
         // Combos are a PROMOTIONS feature; a disabled module simply hides the picker.
         api<ComboOption[]>(`/combos?branchId=${branchId}&active=1`).then(setCombos).catch(() => setCombos([]));
@@ -240,6 +241,7 @@ export default function PosPage() {
     const apiLines = cart.map((l) => ({ menuItemId: l.menuItemId, variantId: l.variantId, optionIds: l.optionIds, qty: l.qty }));
     let orderId = activeOrderId;
     if (orderId) {
+      await api(`/pos/orders/${orderId}`, { method: 'PATCH', body: JSON.stringify({ orderType }) });
       if (apiLines.length) {
         await api(`/pos/orders/${orderId}/lines/replace`, { method: 'POST', body: JSON.stringify({ lines: apiLines }) });
       } else {
@@ -481,6 +483,7 @@ export default function PosPage() {
       picks.set(key, pick);
     }
     setComboPicks([...picks.values()]);
+    if (order.orderType === 'DINE_IN' || order.orderType === 'TAKEAWAY') setOrderType(order.orderType);
     const next: CartLine[] = order.lines.filter((line) => !line.comboId).map((line) => ({
       key: crypto.randomUUID(),
       menuItemId: line.menuItemId,

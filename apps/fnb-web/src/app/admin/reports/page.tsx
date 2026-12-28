@@ -10,8 +10,8 @@ type Dashboard = {
   revenueDay: { groups: { key: string; revenue: number; bills: number }[]; previous: { revenue: number } };
   topItems: { itemName: string; qty: number; revenue: number; foodCostPct: number | null; missingCost?: boolean }[];
   foodCostPct: number | null;
-  inventory: { rows: { warehouse: string; ingredient: string; opening: number; inbound: number; outbound: number; waste: number; closing: number; matched: boolean }[] };
-  cash: { shifts: { shiftId: string; branch: string; openingCash: number; cashSales: number; vietqr: number; expectedCash: number; countedCash: number | null; difference: number | null }[] };
+  inventory: { rows: { warehouse: string; ingredient: string; opening: number; inbound: number; outbound: number; waste: number; closing: number; matched: boolean }[] } | null;
+  cash: { shifts: { shiftId: string; branch: string; openingCash: number; cashSales: number; vietqr: number; expectedCash: number; countedCash: number | null; difference: number | null }[] } | null;
 };
 
 function today() {
@@ -115,23 +115,27 @@ export default function ReportsPage() {
               <div key={i.itemName} className="py-1">{i.itemName}: {i.qty} · {vnd(i.revenue)} {!canSeeCost ? '' : i.foodCostPct != null ? `· FC ${i.foodCostPct.toFixed(1)}%` : '· thiếu giá vốn'}</div>
             ))}
           </section>
-          <section className="card p-5">
-            <h2 className="font-extrabold mb-3">Nhập–Xuất–Tồn</h2>
-            {data.inventory.rows.slice(0, 8).map((r) => (
-              <div key={`${r.warehouse}-${r.ingredient}`} className="py-1 text-sm">
-                {r.warehouse} · {r.ingredient}: {r.opening} +{r.inbound} −{r.outbound} = {r.closing} {r.matched ? '✓' : 'lệch'}
-              </div>
-            ))}
-          </section>
-          <section className="card p-5">
-            <h2 className="font-extrabold mb-3">Đối soát quỹ</h2>
-            {data.cash.shifts.map((s) => (
-              <div key={s.shiftId} className="py-1 text-sm">
-                {s.branch}: đầu {vnd(s.openingCash)} · TM {vnd(s.cashSales)} · QR {vnd(s.vietqr)} · dự kiến {vnd(s.expectedCash)}
-                {s.difference != null ? ` · lệch ${vnd(s.difference)}` : ''}
-              </div>
-            ))}
-          </section>
+          {data.inventory && (
+            <section className="card p-5">
+              <h2 className="font-extrabold mb-3">Nhập–Xuất–Tồn</h2>
+              {data.inventory.rows.slice(0, 8).map((r) => (
+                <div key={`${r.warehouse}-${r.ingredient}`} className="py-1 text-sm">
+                  {r.warehouse} · {r.ingredient}: {r.opening} +{r.inbound} −{r.outbound} = {r.closing} {r.matched ? '✓' : 'lệch'}
+                </div>
+              ))}
+            </section>
+          )}
+          {data.cash && (
+            <section className="card p-5">
+              <h2 className="font-extrabold mb-3">Đối soát quỹ</h2>
+              {data.cash.shifts.map((s) => (
+                <div key={s.shiftId} className="py-1 text-sm">
+                  {s.branch}: đầu {vnd(s.openingCash)} · TM {vnd(s.cashSales)} · QR {vnd(s.vietqr)} · dự kiến {vnd(s.expectedCash)}
+                  {s.difference != null ? ` · lệch ${vnd(s.difference)}` : ''}
+                </div>
+              ))}
+            </section>
+          )}
           <section className="card p-5" style={{ gridColumn: '1 / -1' }}>
             <h2 className="font-extrabold mb-2">Cách tính doanh thu</h2>
             <p>{data.revenueHour.methodology}</p>

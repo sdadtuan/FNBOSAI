@@ -38,21 +38,21 @@ export class BranchesService {
   }
 
   async create(user: AuthUser, dto: CreateBranchDto) {
-    await this.entitlements.assertCanAdd(user.tenantId, 'BRANCH');
-    const branch = await this.prisma.branch.create({
-      data: {
-        tenantId: user.tenantId,
-        code: dto.code,
-        name: dto.name,
-        address: dto.address,
-        phone: dto.phone,
-        taxCode: dto.taxCode,
-        timezone: dto.timezone ?? 'Asia/Ho_Chi_Minh',
-        businessDayCutoff: dto.businessDayCutoff ?? '00:00',
-      },
-    });
-    await this.prisma.branchSetting.create({
-      data: { tenantId: user.tenantId, branchId: branch.id },
+    const branch = await this.entitlements.withinLimit(user.tenantId, 'BRANCH', async (tx) => {
+      const created = await tx.branch.create({
+        data: {
+          tenantId: user.tenantId,
+          code: dto.code,
+          name: dto.name,
+          address: dto.address,
+          phone: dto.phone,
+          taxCode: dto.taxCode,
+          timezone: dto.timezone ?? 'Asia/Ho_Chi_Minh',
+          businessDayCutoff: dto.businessDayCutoff ?? '00:00',
+        },
+      });
+      await tx.branchSetting.create({ data: { tenantId: user.tenantId, branchId: created.id } });
+      return created;
     });
     await this.audit.append({
       tenantId: user.tenantId,
@@ -68,13 +68,12 @@ export class BranchesService {
 
   async update(user: AuthUser, id: string, dto: UpdateBranchDto) {
     const before = await this.get(user, id);
-    if (dto.status === 'ACTIVE' && before.status !== 'ACTIVE') {
-      await this.entitlements.assertCanAdd(user.tenantId, 'BRANCH');
-    }
-    const branch = await this.prisma.branch.update({
-      where: { id: before.id },
-      data: dto,
-    });
+    const reactivating = dto.status === 'ACTIVE' && before.status !== 'ACTIVE';
+    const branch = reactivating
+      ? await this.entitlements.withinLimit(user.tenantId, 'BRANCH', (tx) =>
+          tx.branch.update({ where: { id: before.id }, data: dto }),
+        )
+      : await this.prisma.branch.update({ where: { id: before.id }, data: dto });
     await this.audit.append({
       tenantId: user.tenantId,
       branchId: branch.id,
