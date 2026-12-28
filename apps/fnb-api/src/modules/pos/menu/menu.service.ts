@@ -153,6 +153,7 @@ export class MenuService {
         name: dto.name,
         basePrice: dto.basePrice,
         imageUrl: dto.imageUrl,
+        trackStock: dto.trackStock ?? true,
         variants: {
           create: dto.variants.map((v, i) => ({
             tenantId: user.tenantId,
@@ -196,6 +197,7 @@ export class MenuService {
         basePrice: dto.basePrice,
         imageUrl: dto.imageUrl,
         isActive: dto.isActive,
+        trackStock: dto.trackStock,
       },
     });
     if (dto.variants) {

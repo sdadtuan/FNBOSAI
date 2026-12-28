@@ -25,6 +25,8 @@ import { OutboxWorker } from '../print/outbox.worker';
 import { InventoryService } from '../../inventory/inventory.service';
 import { COST_VIEW_ROLES } from '../../../common/types';
 import { PAYMENT_PAID_HOOK, PaymentPaidHook } from '../payments/payment-hook';
+import { PromotionsService } from '../promotions/promotions.service';
+import { AddComboDto } from '../promotions/dto';
 import {
   CreateOrderDto,
   DiscountDto,
@@ -46,6 +48,7 @@ export class OrdersService {
     private readonly outbox: OutboxWorker,
     @Inject(PAYMENT_PAID_HOOK) private readonly paidHook: PaymentPaidHook,
     private readonly inventory: InventoryService,
+    private readonly promotions: PromotionsService,
   ) {}
 
   private include = {
@@ -53,6 +56,7 @@ export class OrdersService {
     payments: true,
     voids: true,
     mismatches: true,
+    discounts: true,
   } as const;
 
   async get(user: AuthUser, id: string) {
@@ -186,6 +190,7 @@ export class OrdersService {
               qty: line.qty,
               unitPrice: toDecimal(line.unitPrice),
               lineTotal: toDecimal(line.lineTotal),
+              priceSource: line.priceSource,
               note: line.note,
               options: {
                 create: line.options.map((o) => ({
@@ -288,6 +293,7 @@ export class OrdersService {
             qty: row.qty,
             unitPrice: toDecimal(row.unitPrice),
             lineTotal: toDecimal(row.lineTotal),
+            priceSource: row.priceSource,
             note: row.note,
             options: {
               create: row.options.map((o) => ({
@@ -392,6 +398,7 @@ export class OrdersService {
           qty: quoted.qty,
           unitPrice: toDecimal(quoted.unitPrice),
           lineTotal: toDecimal(quoted.lineTotal),
+          priceSource: quoted.priceSource,
           note: quoted.note,
           options: {
             create: quoted.options.map((o) => ({
@@ -421,6 +428,7 @@ export class OrdersService {
         where: { id: lineId, orderId, tenantId: user.tenantId },
       });
       if (!line) throw new NotFoundException('Không tìm thấy dòng món');
+      if (line.comboInstanceId) throw new BadRequestException('Món trong combo không sửa riêng; xoá combo và thêm lại');
       await tx.orderLineOption.deleteMany({
         where: { tenantId: user.tenantId, orderLineId: lineId },
       });
@@ -441,7 +449,13 @@ export class OrdersService {
         where: { id: lineId, orderId, tenantId: user.tenantId },
       });
       if (!line) throw new NotFoundException('Không tìm thấy dòng món');
-      await tx.orderLine.delete({ where: { id: lineId } });
+      if (line.comboInstanceId) {
+        await tx.orderLine.deleteMany({
+          where: { orderId, tenantId: user.tenantId, comboInstanceId: line.comboInstanceId },
+        });
+      } else {
+        await tx.orderLine.delete({ where: { id: lineId } });
+      }
     });
     await this.recalc(user.tenantId, orderId);
     return this.get(user, orderId);
@@ -482,6 +496,27 @@ export class OrdersService {
     if (amount < 0 || amount > subtotal) {
       throw new BadRequestException('Số tiền giảm giá không hợp lệ');
     }
+    if (amount > 0) {
+      const applied = await this.prisma.orderDiscount.findMany({
+        where: { tenantId: user.tenantId, orderId: id, promotionId: { not: null } },
+        select: { promotionId: true },
+      });
+      const exclusive = applied.length
+        ? await this.prisma.promotion.findFirst({
+            where: {
+              tenantId: user.tenantId,
+              id: { in: applied.map((a) => a.promotionId!) },
+              exclusive: true,
+            },
+          })
+        : null;
+      if (exclusive) {
+        throw new BadRequestException(`CTKM ${exclusive.code} không cộng dồn với giảm giá tay (BR-03)`);
+      }
+      if (amount > subtotal - toNumber(order.promotionDiscount)) {
+        throw new BadRequestException('Giảm giá tay cộng CTKM vượt giá trị đơn');
+      }
+    }
     const pct = subtotal ? (amount / subtotal) * 100 : 0;
     let approvedBy: string | null = null;
     const overLimit =
@@ -508,14 +543,14 @@ export class OrdersService {
       await tx.order.update({
         where: { id },
         data: {
-          discountTotal: toDecimal(amount),
+          manualDiscount: toDecimal(amount),
           discountPercent: dto.percent ?? null,
           discountReason: dto.reason,
           discountApprovedBy: approvedBy,
         },
       });
+      await this.recalcLocked(tx, user.tenantId, id);
     });
-    await this.recalc(user.tenantId, id);
     await this.audit.append({
       tenantId: user.tenantId,
       branchId: order.branchId,
@@ -611,6 +646,16 @@ export class OrdersService {
       }
       if (locked.status !== 'OPEN') {
         throw new BadRequestException('Chỉ thanh toán đơn đang mở');
+      }
+      if (locked.voucherId) {
+        await tx.$queryRaw`SELECT id FROM vouchers WHERE id = ${locked.voucherId} AND tenant_id = ${user.tenantId} FOR UPDATE`;
+        const voucher = await tx.voucher.findFirst({
+          where: { id: locked.voucherId, tenantId: user.tenantId },
+          include: { promotion: true },
+        });
+        if (!voucher) throw new BadRequestException('Voucher không hợp lệ');
+        this.promotions.assertVoucherUsable(voucher);
+        await tx.voucher.update({ where: { id: voucher.id }, data: { usedCount: { increment: 1 } } });
       }
 
       for (const p of dto.payments) {
@@ -993,14 +1038,16 @@ export class OrdersService {
 
   private assertDiscountAtPay(
     user: AuthUser,
-    order: { subtotal: unknown; discountTotal: unknown; discountApprovedBy: string | null },
+    order: { subtotal: unknown; discountTotal: unknown; manualDiscount: unknown; discountApprovedBy: string | null },
   ) {
     const subtotal = toNumber(order.subtotal as never);
     const discount = toNumber(order.discountTotal as never);
     if (discount < 0 || discount > subtotal) {
       throw new BadRequestException('Giảm giá không được vượt giá trị đơn');
     }
-    const pct = subtotal ? (discount / subtotal) * 100 : 0;
+    // Automatic promotions are policy, not cashier discretion; only manual discounts count toward the limit.
+    const manual = toNumber(order.manualDiscount as never);
+    const pct = subtotal ? (manual / subtotal) * 100 : 0;
     if (user.roleCode === 'CASHIER' && pct > CASHIER_DISCOUNT_LIMIT_PCT && !order.discountApprovedBy) {
       throw new ForbiddenException('Giảm giá vượt hạn mức, cần quản lý duyệt');
     }
@@ -1020,27 +1067,150 @@ export class OrdersService {
     return order;
   }
 
+  /**
+   * Totals = lines − (manual discount + automatic promotions). Promotion discounts are
+   * allocated to order lines and recorded per promotion for effectiveness reporting.
+   */
   private async recalc(tenantId: string, orderId: string) {
-    const order = await this.prisma.order.findFirstOrThrow({
+    return this.prisma.$transaction((tx) => this.recalcLocked(tx, tenantId, orderId));
+  }
+
+  /** Must run inside a transaction: the order row lock keeps totals from racing payment. */
+  private async recalcLocked(tx: Prisma.TransactionClient, tenantId: string, orderId: string) {
+    await tx.$queryRaw`SELECT id FROM orders WHERE id = ${orderId} AND tenant_id = ${tenantId} FOR UPDATE`;
+    const order = await tx.order.findFirstOrThrow({
       where: { id: orderId, tenantId },
-      include: { lines: true },
+      include: { lines: { include: { options: true } } },
     });
+    if (order.status !== 'OPEN' && order.status !== 'HELD') return;
     const subtotal = order.lines.reduce((s, l) => s + toNumber(l.lineTotal), 0);
-    let discount = toNumber(order.discountTotal);
+    let manual = toNumber(order.manualDiscount);
     if (order.discountPercent != null) {
-      discount = Math.round((subtotal * order.discountPercent) / 100);
+      manual = Math.round((subtotal * order.discountPercent) / 100);
     }
-    discount = Math.min(Math.max(0, discount), subtotal);
+    manual = Math.min(Math.max(0, manual), subtotal);
+    const promo = await this.promotions.evaluateForOrder(tenantId, order, order.lines, manual);
+    const discount = Math.min(subtotal, manual + promo.total);
     const totals = await this.pricing.totals(tenantId, order.branchId, subtotal, discount);
-    await this.prisma.order.update({
+    const voucherApplied = !order.voucherId || promo.applied.some((a) => a.voucherId === order.voucherId);
+    await tx.orderDiscount.deleteMany({ where: { tenantId, orderId } });
+    for (const a of promo.applied) {
+      await tx.orderDiscount.create({
+        data: {
+          tenantId,
+          orderId,
+          promotionId: a.promotionId,
+          voucherId: a.voucherId,
+          name: a.name,
+          amount: toDecimal(a.amount),
+          allocationJson: a.allocation,
+        },
+      });
+    }
+    for (const line of order.lines) {
+      const value = promo.lineDiscounts[line.id] ?? 0;
+      if (toNumber(line.discountAmount) !== value) {
+        await tx.orderLine.update({ where: { id: line.id }, data: { discountAmount: toDecimal(value) } });
+      }
+    }
+    await tx.order.update({
       where: { id: orderId },
       data: {
         subtotal: toDecimal(totals.subtotal),
+        manualDiscount: toDecimal(manual),
+        promotionDiscount: toDecimal(promo.total),
         discountTotal: toDecimal(discount),
         taxTotal: toDecimal(totals.taxTotal),
         grandTotal: toDecimal(totals.grandTotal),
+        ...(voucherApplied ? {} : { voucherId: null }),
       },
     });
+    return { ...promo, voucherDropped: !voucherApplied };
+  }
+
+  async reprice(user: AuthUser, id: string) {
+    await this.requireMutable(user, id);
+    await this.recalc(user.tenantId, id);
+    return this.get(user, id);
+  }
+
+  /** FN-0604: attach a voucher; rejected with the reason when its promotion cannot apply. */
+  async applyVoucher(user: AuthUser, id: string, code: string) {
+    const order = await this.requireMutable(user, id);
+    const voucher = await this.promotions.checkVoucher(user.tenantId, code);
+    await this.prisma.$transaction(async (tx) => {
+      await tx.order.update({ where: { id: order.id }, data: { voucherId: voucher.id } });
+      const result = await this.recalcLocked(tx, user.tenantId, id);
+      if (!result) throw new BadRequestException('Bill đã thanh toán không được sửa');
+      if (!result.applied.some((a) => a.voucherId === voucher.id)) {
+        const reason = result.skipped.find((s) => s.code === voucher.promotion.code)?.reason;
+        throw new BadRequestException(
+          `Voucher ${voucher.code} không áp được cho bill này${reason ? `: ${reason}` : ''}`,
+        );
+      }
+    });
+    await this.audit.append({
+      tenantId: user.tenantId,
+      branchId: order.branchId,
+      actorId: user.sub,
+      action: 'ORDER_VOUCHER_APPLY',
+      entityType: 'Order',
+      entityId: id,
+      afterJson: { voucher: voucher.code, promotion: voucher.promotion.code },
+    });
+    return this.get(user, id);
+  }
+
+  async removeVoucher(user: AuthUser, id: string) {
+    const order = await this.requireMutable(user, id);
+    await this.prisma.order.update({ where: { id: order.id }, data: { voucherId: null } });
+    await this.recalc(user.tenantId, id);
+    return this.get(user, id);
+  }
+
+  async addCombo(user: AuthUser, id: string, dto: AddComboDto) {
+    const order = await this.requireMutable(user, id);
+    if (order.pendingPeriodReview) throw new BadRequestException('Bill chờ xử lý kỳ khoá, không sửa món');
+    const { combo, sets } = await this.promotions.quoteCombo(user.tenantId, order.branchId, dto);
+    await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM orders WHERE id = ${id} AND tenant_id = ${user.tenantId} FOR UPDATE`;
+      const locked = await tx.order.findFirst({ where: { id, tenantId: user.tenantId } });
+      if (!locked || (locked.status !== 'OPEN' && locked.status !== 'HELD')) {
+        throw new BadRequestException('Bill đã thanh toán không được sửa');
+      }
+      for (const set of sets) {
+        for (const line of set.lines) {
+          await tx.orderLine.create({
+            data: {
+              tenantId: user.tenantId,
+              orderId: id,
+              menuItemId: line.menuItemId,
+              variantId: line.variantId,
+              itemName: line.itemName,
+              variantName: line.variantName,
+              qty: line.qty,
+              unitPrice: toDecimal(line.unitPrice),
+              lineTotal: toDecimal(line.lineTotal),
+              priceSource: 'COMBO',
+              comboId: combo.id,
+              comboInstanceId: set.instanceId,
+              note: combo.name,
+              options: {
+                create: line.options.map((o) => ({
+                  tenantId: user.tenantId,
+                  optionId: o.optionId,
+                  groupName: o.groupName,
+                  nameSnapshot: o.nameSnapshot,
+                  priceDelta: toDecimal(o.priceDelta),
+                })),
+              },
+            },
+          });
+        }
+      }
+    });
+    await this.recalc(user.tenantId, id);
+    return this.get(user, id);
   }
 
   private async nextOrderNo(tenantId: string, branchId: string) {

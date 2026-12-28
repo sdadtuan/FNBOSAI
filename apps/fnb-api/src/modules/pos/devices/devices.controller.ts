@@ -11,6 +11,7 @@ import { assertBranchAccess } from '../../../common/branch-scope';
 import { RegisterDeviceDto } from '../orders/dto';
 import { AuditService } from '../../core/audit/audit.service';
 import { NotFoundException } from '@nestjs/common';
+import { EntitlementsService } from '../../saas/entitlements.service';
 
 @Controller('pos/devices')
 @UseGuards(JwtAuthGuard, TenantGuard, RolesGuard)
@@ -19,6 +20,7 @@ export class DevicesController {
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
+    private readonly entitlements: EntitlementsService,
   ) {}
 
   @Get()
@@ -34,6 +36,7 @@ export class DevicesController {
   @Post()
   async register(@CurrentUser() user: AuthUser, @Body() dto: RegisterDeviceDto) {
     assertBranchAccess(user, dto.branchId);
+    await this.entitlements.assertCanAdd(user.tenantId, 'POS_DEVICE');
     const token = randomBytes(24).toString('hex');
     const device = await this.prisma.device.create({
       data: {

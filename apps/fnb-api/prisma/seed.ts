@@ -654,6 +654,169 @@ async function seedInventory(
   }
 }
 
+const PLANS = [
+  {
+    code: 'STARTER', name: 'Starter', priceMonthly: 299000, priceYearly: 2990000,
+    maxBranches: 1, maxPosDevices: 2, featuresJson: ['POS', 'INVENTORY'], sortOrder: 1,
+  },
+  {
+    code: 'PRO', name: 'Pro', priceMonthly: 699000, priceYearly: 6990000,
+    maxBranches: 5, maxPosDevices: 10,
+    featuresJson: ['POS', 'INVENTORY', 'FINANCE', 'HRM', 'BUSINESS', 'PROMOTIONS'], sortOrder: 2,
+  },
+  {
+    code: 'CHAIN', name: 'Chain', priceMonthly: 1499000, priceYearly: 14990000,
+    maxBranches: null, maxPosDevices: null,
+    featuresJson: ['POS', 'INVENTORY', 'FINANCE', 'HRM', 'BUSINESS', 'PROMOTIONS', 'AI_AGENT'], sortOrder: 3,
+  },
+];
+
+function vnMonthKey(date = new Date()) {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Ho_Chi_Minh', year: 'numeric', month: '2-digit' })
+    .format(date)
+    .slice(0, 7);
+}
+
+async function seedPlatform(passwordHash: string) {
+  for (const plan of PLANS) {
+    await prisma.saasPlan.upsert({ where: { code: plan.code }, update: {}, create: plan });
+  }
+  const platform = await prisma.tenant.upsert({
+    where: { code: 'PTT_PLATFORM' },
+    update: { isPlatform: true, status: 'ACTIVE' },
+    create: { code: 'PTT_PLATFORM', name: 'PTT Platform', status: 'ACTIVE', isPlatform: true },
+  });
+  await prisma.role.upsert({
+    where: { tenantId_code: { tenantId: platform.id, code: 'SUPER_ADMIN' } },
+    update: {},
+    create: { tenantId: platform.id, code: 'SUPER_ADMIN', name: 'Quản trị nền tảng PTT' },
+  });
+  const existing = await prisma.employee.findFirst({ where: { tenantId: platform.id, email: 'super@ptt.local' } });
+  if (existing) {
+    await prisma.employee.update({ where: { id: existing.id }, data: { passwordHash, isActive: true, roleCode: 'SUPER_ADMIN' } });
+  } else {
+    await prisma.employee.create({
+      data: { tenantId: platform.id, email: 'super@ptt.local', fullName: 'PTT Super Admin', passwordHash, roleCode: 'SUPER_ADMIN' },
+    });
+  }
+}
+
+async function seedSubscription(tenantCode: string, planCode: string, cycle: 'MONTHLY' | 'YEARLY') {
+  const tenant = await prisma.tenant.findUniqueOrThrow({ where: { code: tenantCode } });
+  const current = await prisma.tenantSubscription.findFirst({ where: { tenantId: tenant.id, isCurrent: true } });
+  if (current) return;
+  const plan = await prisma.saasPlan.findUniqueOrThrow({ where: { code: planCode } });
+  const startAt = new Date();
+  const endAt = new Date(startAt);
+  if (cycle === 'YEARLY') endAt.setUTCFullYear(endAt.getUTCFullYear() + 1);
+  else endAt.setUTCMonth(endAt.getUTCMonth() + 1);
+  const price = cycle === 'YEARLY' ? plan.priceYearly : plan.priceMonthly;
+  const sub = await prisma.tenantSubscription.create({
+    data: {
+      tenantId: tenant.id, planId: plan.id, billingCycle: cycle, status: 'ACTIVE', price,
+      startAt, endAt, graceDays: plan.graceDays, isCurrent: true, note: 'Seed dev',
+    },
+  });
+  await prisma.saasInvoice.create({
+    data: {
+      tenantId: tenant.id, subscriptionId: sub.id, invoiceNo: `SEED-${tenantCode}-${startAt.getUTCFullYear()}`,
+      periodStart: startAt, periodEnd: endAt, amount: price, status: 'PAID', paidAt: startAt, method: 'BANK_TRANSFER',
+    },
+  });
+}
+
+async function seedKpi(tenantCode: string, revenueTarget: number, ordersTarget: number) {
+  const tenant = await prisma.tenant.findUniqueOrThrow({ where: { code: tenantCode } });
+  const owner = await prisma.employee.findFirstOrThrow({ where: { tenantId: tenant.id, roleCode: 'OWNER' } });
+  const branches = await prisma.branch.findMany({ where: { tenantId: tenant.id, status: 'ACTIVE' } });
+  const periodKey = vnMonthKey();
+  for (const branch of branches) {
+    for (const [metric, targetValue] of [['REVENUE', revenueTarget], ['ORDERS', ordersTarget]] as const) {
+      await prisma.kpiTarget.upsert({
+        where: {
+          tenantId_branchId_periodType_periodKey_metric: {
+            tenantId: tenant.id, branchId: branch.id, periodType: 'MONTH', periodKey, metric,
+          },
+        },
+        update: {},
+        create: {
+          tenantId: tenant.id, branchId: branch.id, periodType: 'MONTH', periodKey, metric,
+          targetValue, createdById: owner.id,
+        },
+      });
+    }
+  }
+}
+
+/** Sample promotions are voucher-only or inactive so they never change totals of normal POS bills. */
+async function seedPromotions(tenantCode: string, kind: 'cafe' | 'tea') {
+  const tenant = await prisma.tenant.findUniqueOrThrow({ where: { code: tenantCode } });
+  const tenantId = tenant.id;
+  const owner = await prisma.employee.findFirstOrThrow({ where: { tenantId, roleCode: 'OWNER' } });
+  const startAt = new Date();
+  startAt.setUTCDate(startAt.getUTCDate() - 1);
+  const endAt = new Date(startAt);
+  endAt.setUTCFullYear(endAt.getUTCFullYear() + 1);
+  const promos =
+    kind === 'cafe'
+      ? [
+          { code: 'ALPHA_VC10', name: 'Voucher giảm 10% (tối đa 30k)', type: 'PERCENT' as const, value: 10, maxDiscount: 30000, requiresVoucher: true, isActive: true, voucher: 'ALPHA10OFF' },
+          { code: 'ALPHA_HAPPY', name: 'Giờ vàng cà phê đồng giá 25k', type: 'FIXED_PRICE' as const, value: 25000, startTime: '14:00', endTime: '16:00', exclusive: true, priority: 10, isActive: false, categoryName: 'Cà phê' },
+        ]
+      : [
+          { code: 'BETA_20K', name: 'Voucher giảm 20k bill từ 100k', type: 'AMOUNT' as const, value: 20000, minSubtotal: 100000, requiresVoucher: true, isActive: true, voucher: 'BETA20K' },
+          { code: 'BETA_MUA2T1', name: 'Mua 2 tặng 1 trà sữa', type: 'BUY_X_GET_Y' as const, value: 0, buyQty: 2, getQty: 1, isActive: false, categoryName: 'Trà sữa' },
+        ];
+  for (const p of promos) {
+    const exists = await prisma.promotion.findFirst({ where: { tenantId, code: p.code } });
+    if (exists) continue;
+    const category = 'categoryName' in p && p.categoryName
+      ? await prisma.category.findFirst({ where: { tenantId, name: p.categoryName } })
+      : null;
+    const promo = await prisma.promotion.create({
+      data: {
+        tenantId, code: p.code, name: p.name, type: p.type, value: p.value,
+        priority: 'priority' in p ? p.priority : 0,
+        exclusive: 'exclusive' in p ? p.exclusive : false,
+        requiresVoucher: 'requiresVoucher' in p ? p.requiresVoucher : false,
+        minSubtotal: 'minSubtotal' in p ? p.minSubtotal : 0,
+        maxDiscount: 'maxDiscount' in p ? p.maxDiscount : null,
+        buyQty: 'buyQty' in p ? p.buyQty : null,
+        getQty: 'getQty' in p ? p.getQty : null,
+        startTime: 'startTime' in p ? p.startTime : null,
+        endTime: 'endTime' in p ? p.endTime : null,
+        startAt, endAt, isActive: p.isActive, createdById: owner.id,
+        rules: category ? { create: [{ tenantId, categoryId: category.id }] } : undefined,
+      },
+    });
+    if ('voucher' in p && p.voucher) {
+      await prisma.voucher.create({
+        data: { tenantId, promotionId: promo.id, code: p.voucher, batchNo: 'SEED', maxUses: 1000, expiresAt: endAt },
+      });
+    }
+  }
+  const comboCode = kind === 'cafe' ? 'CB_SANG' : 'CB_DOI';
+  if (!(await prisma.combo.findFirst({ where: { tenantId, code: comboCode } }))) {
+    const skus = kind === 'cafe' ? ['CF-SUA', 'CF-BAC'] : ['TS-TC', 'TS-TC'];
+    const items = [];
+    for (const sku of skus) {
+      const item = await prisma.menuItem.findUniqueOrThrow({
+        where: { tenantId_sku: { tenantId, sku } },
+        include: { variants: true },
+      });
+      items.push({ menuItemId: item.id, variantId: item.variants.find((v) => v.name === 'M')?.id ?? null });
+    }
+    await prisma.combo.create({
+      data: {
+        tenantId, code: comboCode,
+        name: kind === 'cafe' ? 'Combo sáng: Cà phê sữa + Bạc xỉu' : 'Combo đôi trà sữa',
+        price: 60000,
+        items: { create: items.map((i, idx) => ({ tenantId, ...i, qty: 1, sortOrder: idx })) },
+      },
+    });
+  }
+}
+
 async function main() {
   if (process.env.NODE_ENV === 'production') {
     throw new Error('Seed mẫu bị chặn trên production. Không tạo mật khẩu/PIN mẫu.');
@@ -680,6 +843,13 @@ async function main() {
       { code: 'TB2', name: 'Beta Phú Nhuận', address: '45 Phan Xích Long, Phú Nhuận, TP.HCM' },
     ],
   });
+  await seedPlatform(await bcrypt.hash(PASSWORD, 10));
+  await seedSubscription('CAFE_ALPHA', 'CHAIN', 'YEARLY');
+  await seedSubscription('TEA_BETA', 'PRO', 'YEARLY');
+  await seedKpi('CAFE_ALPHA', 150_000_000, 3000);
+  await seedKpi('TEA_BETA', 120_000_000, 2500);
+  await seedPromotions('CAFE_ALPHA', 'cafe');
+  await seedPromotions('TEA_BETA', 'tea');
 }
 
 main()

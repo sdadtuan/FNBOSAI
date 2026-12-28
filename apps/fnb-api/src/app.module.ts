@@ -10,6 +10,8 @@ import { HrmModule } from './modules/hrm/hrm.module';
 import { FinanceModule } from './modules/finance/finance.module';
 import { BusinessModule } from './modules/business/business.module';
 import { AiAgentModule } from './modules/ai-agent/ai-agent.module';
+import { SaasModule } from './modules/saas/saas.module';
+import { SuperAdminModule } from './modules/super-admin/super-admin.module';
 import { HealthController } from './health.controller';
 
 @Module({
@@ -17,6 +19,7 @@ import { HealthController } from './health.controller';
     ConfigModule.forRoot({ isGlobal: true, envFilePath: ['.env'] }),
     PrismaModule,
     AuditModule,
+    SaasModule,
     CoreModule,
     PosModule,
     InventoryModule,
@@ -25,6 +28,7 @@ import { HealthController } from './health.controller';
     FinanceModule,
     BusinessModule,
     AiAgentModule,
+    SuperAdminModule,
   ],
   controllers: [HealthController],
 })

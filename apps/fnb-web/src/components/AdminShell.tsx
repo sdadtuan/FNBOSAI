@@ -2,10 +2,23 @@
 
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
-import { useEffect, useState } from 'react';
-import { clearSession, getUser, SessionUser } from '@/lib/api';
+import { createContext, useContext, useEffect, useState } from 'react';
+import { api, clearSession, getUser, SessionUser } from '@/lib/api';
+import { homePath, isHrefEnabled, SaasMe, subscriptionBanner } from '@/lib/entitlements';
+
+const SaasContext = createContext<SaasMe | null>(null);
+
+/** Subscription/entitlement state of the current tenant (null until loaded). */
+export function useSaas() {
+  return useContext(SaasContext);
+}
 
 const NAV = [
+  { href: '/admin/dashboard', label: 'Tổng quan', c1: '#00C896', c2: '#7C3AED' },
+  { href: '/admin/kpi', label: 'KPI', c1: '#FF3D7F', c2: '#FF6B4A' },
+  { href: '/admin/menu-engineering', label: 'Menu Eng.', c1: '#FFB800', c2: '#FF7A00' },
+  { href: '/admin/analytics', label: 'Phân tích', c1: '#0EA5E9', c2: '#7C3AED' },
+  { href: '/admin/promotions', label: 'Khuyến mãi', c1: '#E11D48', c2: '#FFB800' },
   { href: '/admin/branches', label: 'Chi nhánh', c1: '#00C896', c2: '#0EA5E9' },
   { href: '/admin/employees', label: 'Nhân viên', c1: '#7C3AED', c2: '#C026D3' },
   { href: '/admin/hrm/profiles', label: 'Hồ sơ NS', c1: '#7C3AED', c2: '#A78BFA' },
@@ -15,6 +28,7 @@ const NAV = [
   { href: '/admin/hrm/payroll', label: 'Bảng lương', c1: '#E11D48', c2: '#FB7185' },
   { href: '/admin/hrm/labor-cost', label: 'Labor Cost', c1: '#059669', c2: '#34D399' },
   { href: '/admin/menu', label: 'Thực đơn', c1: '#FF6B4A', c2: '#FFB800' },
+  { href: '/admin/menu-io', label: 'Nhập/Xuất menu', c1: '#16A34A', c2: '#0EA5E9' },
   { href: '/admin/options', label: 'Tuỳ chọn', c1: '#FF3D7F', c2: '#FF6B4A' },
   { href: '/admin/printers', label: 'Máy in', c1: '#2563EB', c2: '#06B6D4' },
   { href: '/admin/devices', label: 'Thiết bị', c1: '#0F766E', c2: '#14B8A6' },
@@ -32,7 +46,12 @@ const NAV = [
   { href: '/admin/finance/export', label: 'Xuất Excel', c1: '#15803D', c2: '#4ADE80' },
   { href: '/admin/reports', label: 'Báo cáo', c1: '#F59E0B', c2: '#EF4444' },
   { href: '/admin/audit', label: 'Audit', c1: '#6366F1', c2: '#06B6D4' },
+  { href: '/admin/support', label: 'Hỗ trợ PTT', c1: '#7C3AED', c2: '#C026D3' },
 ];
+
+const BUSINESS_HREFS = new Set(['/admin/dashboard', '/admin/kpi', '/admin/menu-engineering', '/admin/analytics']);
+const OWNER_ONLY_HREFS = new Set(['/admin/support']);
+const MENU_WRITE_HREFS = new Set(['/admin/promotions', '/admin/menu-io']);
 
 const SALARY_HREFS = new Set(['/admin/hrm/profiles', '/admin/hrm/pay-rules', '/admin/hrm/payroll']);
 const HRM_HREFS = new Set([
@@ -60,6 +79,7 @@ export function AdminShell({ children, title }: { children: React.ReactNode; tit
   const pathname = usePathname();
   const router = useRouter();
   const [user, setUser] = useState<SessionUser | null>(null);
+  const [saas, setSaas] = useState<SaasMe | null>(null);
   const [dark, setDark] = useState(false);
 
   useEffect(() => {
@@ -68,7 +88,12 @@ export function AdminShell({ children, title }: { children: React.ReactNode; tit
       router.replace('/login');
       return;
     }
+    if (u.isPlatform) {
+      router.replace(homePath(u));
+      return;
+    }
     setUser(u);
+    api<SaasMe>('/saas/me').then(setSaas).catch(() => setSaas(null));
     const theme = localStorage.getItem('fnb_theme') === 'dark';
     setDark(theme);
     document.documentElement.setAttribute('data-theme', theme ? 'dark' : 'light');
@@ -82,14 +107,20 @@ export function AdminShell({ children, title }: { children: React.ReactNode; tit
   }
 
   if (!user) return null;
+  const banner = subscriptionBanner(saas);
 
   return (
+    <SaasContext.Provider value={saas}>
     <div className="min-h-screen grid" style={{ gridTemplateColumns: '108px 1fr' }}>
       <aside className="sticky top-0 h-screen px-3 py-4 flex flex-col items-center gap-4 text-white overflow-y-auto" style={{ background: 'var(--dock)' }}>
         <div className="w-[54px] h-[54px] rounded-[19px] grid place-items-center font-extrabold" style={{ background: 'var(--g-brand)' }}>F</div>
         <div className="text-[12px] font-extrabold tracking-wide">FNBOSAI</div>
         <nav className="flex flex-col gap-3 w-full items-center mt-2">
           {NAV.filter((item) => {
+            if (!isHrefEnabled(item.href, saas?.features)) return false;
+            if (BUSINESS_HREFS.has(item.href) && !['OWNER', 'CHAIN_MANAGER', 'BRANCH_MANAGER', 'ACCOUNTANT_HR'].includes(user.roleCode)) return false;
+            if (OWNER_ONLY_HREFS.has(item.href) && user.roleCode !== 'OWNER') return false;
+            if (MENU_WRITE_HREFS.has(item.href) && !['OWNER', 'CHAIN_MANAGER', 'BRANCH_MANAGER'].includes(user.roleCode)) return false;
             if (user.roleCode === 'CASHIER' && (item.href === '/admin/audit' || item.href === '/admin/reports' || item.href === '/admin/devices' || FINANCE_HREFS.has(item.href) || item.href === '/admin/finance/purchase-orders' || item.href === '/admin/finance/transfers')) return false;
             if (user.roleCode === 'BARISTA' && (FINANCE_HREFS.has(item.href) || item.href.startsWith('/admin/finance') || item.href === '/admin/devices')) return false;
             if (user.roleCode === 'WAREHOUSE' && FINANCE_HREFS.has(item.href)) return false;
@@ -122,14 +153,17 @@ export function AdminShell({ children, title }: { children: React.ReactNode; tit
             <b>{user.tenantName}</b>
             <div className="text-xs" style={{ color: 'var(--text-3)' }}>{user.fullName} · {user.roleCode}</div>
           </div>
+          {saas?.plan && <span className="chip"><span className="live" />Gói {saas.plan.name}</span>}
           <div className="flex-1" />
           <button className="btn" onClick={toggleTheme}>{dark ? 'Sáng' : 'Tối'}</button>
         </header>
         <main className="px-7 pb-10">
+          {banner && <div className={`banner banner-${banner.tone}`}>{banner.text}</div>}
           <h1 className="text-3xl font-extrabold tracking-tight mb-5">{title}</h1>
           {children}
         </main>
       </div>
     </div>
+    </SaasContext.Provider>
   );
 }

@@ -22,6 +22,10 @@ import {
   PRINTER_WRITE_ROLES,
 } from '../../../common/types';
 import { MenuService } from './menu.service';
+import { MenuIoService } from './menu-io.service';
+import { MenuImportDto } from '../promotions/dto';
+import { Res } from '@nestjs/common';
+import { Response } from 'express';
 import {
   CreateCategoryDto,
   CreateMenuItemDto,
@@ -221,5 +225,30 @@ export class PosMenuController {
   @Roles(...POS_MENU_ROLES)
   menuByBranch(@CurrentUser() user: AuthUser, @Param('branchId') branchId: string) {
     return this.menu.posMenu(user, branchId);
+  }
+}
+
+@Controller('menu-io')
+@UseGuards(JwtAuthGuard, TenantGuard, RolesGuard)
+@Roles(...MENU_WRITE_ROLES)
+export class MenuIoController {
+  constructor(private readonly io: MenuIoService) {}
+
+  @Get('export')
+  async export(@CurrentUser() user: AuthUser, @Query('format') format: string, @Res() res: Response) {
+    const file = await this.io.export(user, format || 'csv');
+    res.setHeader('Content-Type', file.mime);
+    res.setHeader('Content-Disposition', `attachment; filename="${file.filename}"`);
+    res.send(file.body);
+  }
+
+  @Post('import/preview')
+  preview(@CurrentUser() user: AuthUser, @Body() dto: MenuImportDto) {
+    return this.io.preview(user, dto.csv);
+  }
+
+  @Post('import/commit')
+  commit(@CurrentUser() user: AuthUser, @Body() dto: MenuImportDto) {
+    return this.io.commit(user, dto.csv);
   }
 }

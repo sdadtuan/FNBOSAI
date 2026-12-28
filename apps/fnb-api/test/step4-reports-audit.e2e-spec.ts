@@ -212,9 +212,11 @@ describe('Step 4 reports, audit, isolation, idempotent replay', () => {
 
     const prisma = prismaOf(app);
     await prisma.branch.update({ where: { id: branchId }, data: { businessDayCutoff: '04:00' } });
-    const cutoffPaidAt = new Date('2026-12-27T19:30:00.000Z');
+    // 02:30 local on Jan 11 belongs to business day Jan 10 with a 04:00 cutoff. A fixed past date
+    // keeps "next day" free of bills created by today's test run.
+    const cutoffPaidAt = new Date('2026-01-10T19:30:00.000Z');
     await prisma.order.update({ where: { id: paid.paid.id }, data: { paidAt: cutoffPaidAt } });
-    expect(businessDate(cutoffPaidAt, 'Asia/Ho_Chi_Minh', '04:00')).toBe('2026-12-27');
+    expect(businessDate(cutoffPaidAt, 'Asia/Ho_Chi_Minh', '04:00')).toBe('2026-01-10');
 
     const today = businessDate(new Date(), 'Asia/Ho_Chi_Minh', '04:00');
     const reportToday = await request(app.getHttpServer())
@@ -240,18 +242,15 @@ describe('Step 4 reports, audit, isolation, idempotent replay', () => {
     expect(reportToday.body.methodology).toMatch(/grandTotal/);
 
     const cutoffDay = await request(app.getHttpServer())
-      .get(`/api/reports/revenue?from=2026-12-27&to=2026-12-27&branchId=${branchId}`)
+      .get(`/api/reports/revenue?from=2026-01-10&to=2026-01-10&branchId=${branchId}`)
       .set({ Authorization: `Bearer ${ownerToken}` })
       .expect(200);
     expect(cutoffDay.body.current.bills).toBeGreaterThanOrEqual(1);
     const nextDay = await request(app.getHttpServer())
-      .get(`/api/reports/revenue?from=2026-12-28&to=2026-12-28&branchId=${branchId}`)
+      .get(`/api/reports/revenue?from=2026-01-11&to=2026-01-11&branchId=${branchId}`)
       .set({ Authorization: `Bearer ${ownerToken}` })
       .expect(200);
-    const stillOnNext = (await prisma.order.findUniqueOrThrow({ where: { id: paid.paid.id } }));
-    if (businessDate(stillOnNext.paidAt!, 'Asia/Ho_Chi_Minh', '04:00') === '2026-12-27') {
-      expect(nextDay.body.groups.find((g: { key: string }) => g.key === '2026-12-28')?.bills ?? 0).toBe(0);
-    }
+    expect(nextDay.body.current.bills).toBe(0);
     await prisma.branch.update({ where: { id: branchId }, data: { businessDayCutoff: '00:00' } });
   });
 

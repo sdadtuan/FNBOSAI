@@ -8,7 +8,15 @@ import {
   OptionsController,
   PosMenuController,
   PrintersController,
+  MenuIoController,
 } from './menu/menu.controllers';
+import { MenuIoService } from './menu/menu-io.service';
+import { PromotionsService } from './promotions/promotions.service';
+import {
+  CombosController,
+  PromotionsController,
+  VouchersController,
+} from './promotions/promotions.controller';
 import { PricingService } from './pricing/pricing.service';
 import { OrdersService } from './orders/orders.service';
 import { OrdersController } from './orders/orders.controller';
@@ -37,6 +45,10 @@ import { OutboxWorker } from './print/outbox.worker';
     PrintJobsController,
     PrintBridgeController,
     DevicesController,
+    MenuIoController,
+    PromotionsController,
+    VouchersController,
+    CombosController,
   ],
   providers: [
     MenuService,
@@ -45,6 +57,8 @@ import { OutboxWorker } from './print/outbox.worker';
     ShiftsService,
     PrintService,
     OutboxWorker,
+    MenuIoService,
+    PromotionsService,
   ],
 })
 export class PosModule {}

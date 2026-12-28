@@ -25,6 +25,9 @@ export type QuotedLine = {
   qty: number;
   unitPrice: number;
   lineTotal: number;
+  /** BR-04 source of the base price: branch override or the standard menu price. */
+  priceSource: 'BRANCH' | 'STANDARD' | 'COMBO';
+  basePrice: number;
   note?: string;
   options: QuotedOption[];
 };
@@ -69,7 +72,8 @@ export class PricingService {
       throw new BadRequestException(`Món ${item.name} đang tạm hết`);
     }
 
-    const base = variantOverride?.price ?? itemOverride?.price ?? variant?.price ?? item.basePrice;
+    const branchPrice = variantOverride?.price ?? itemOverride?.price ?? null;
+    const base = branchPrice ?? variant?.price ?? item.basePrice;
     const selectedIds = input.optionIds ?? [];
     const selected = [];
     for (const optionId of selectedIds) {
@@ -109,6 +113,8 @@ export class PricingService {
       qty: input.qty,
       unitPrice,
       lineTotal: unitPrice * input.qty,
+      priceSource: branchPrice !== null ? 'BRANCH' : 'STANDARD',
+      basePrice: base,
       note: input.note,
       options: selected.map((s) => ({
         optionId: s.option.id,
@@ -117,6 +123,23 @@ export class PricingService {
         priceDelta: s.option.priceDelta,
       })),
     };
+  }
+
+  /** Default choices for required option groups (used when a combo is added without picks). */
+  async defaultOptionIds(tenantId: string, menuItemId: string) {
+    const links = await this.prisma.menuItemOptionGroup.findMany({
+      where: { tenantId, menuItemId },
+      include: { optionGroup: { include: { options: { where: { isActive: true }, orderBy: { sortOrder: 'asc' } } } } },
+    });
+    const ids: string[] = [];
+    for (const link of links) {
+      const g = link.optionGroup;
+      const need = g.isRequired ? Math.max(g.minSelect, 1) : g.minSelect;
+      if (!need) continue;
+      const picks = [...g.options].sort((a, b) => Number(b.isDefault) - Number(a.isDefault)).slice(0, need);
+      ids.push(...picks.map((o) => o.id));
+    }
+    return ids;
   }
 
   async totals(

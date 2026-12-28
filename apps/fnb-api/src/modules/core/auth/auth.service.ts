@@ -120,6 +120,7 @@ export class AuthService {
         tenantId: employee.tenantId,
         tenantCode: employee.tenant.code,
         tenantName: employee.tenant.name,
+        isPlatform: employee.tenant.isPlatform,
         branchIds: user.branchIds,
       },
     };

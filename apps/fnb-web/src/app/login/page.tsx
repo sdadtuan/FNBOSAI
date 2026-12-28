@@ -3,6 +3,7 @@
 import { FormEvent, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { api, setSession, SessionUser } from '@/lib/api';
+import { homePath } from '@/lib/entitlements';
 
 export default function LoginPage() {
   const router = useRouter();
@@ -22,7 +23,7 @@ export default function LoginPage() {
         body: JSON.stringify({ tenantCode, email, password }),
       });
       setSession(res.accessToken, res.user);
-      router.push(res.user.roleCode === 'CASHIER' ? '/pos' : '/admin/reports');
+      router.push(homePath(res.user));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Đăng nhập thất bại');
     } finally {

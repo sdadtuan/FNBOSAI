@@ -10,6 +10,7 @@ datasource db {
 enum TenantStatus {
   ACTIVE
   SUSPENDED
+  CANCELLED
 }
 
 enum BranchStatus {
@@ -58,6 +59,7 @@ model Tenant {
   currency  String       @default("VND")
   allowNegativeStock Boolean @default(true) @map("allow_negative_stock")
   costingMethod CostingMethod @default(WEIGHTED_AVG) @map("costing_method")
+  isPlatform Boolean      @default(false) @map("is_platform")
   createdAt DateTime     @default(now()) @map("created_at")
   updatedAt DateTime     @updatedAt @map("updated_at")
 
@@ -127,6 +129,18 @@ model Tenant {
   salaryAdvances       SalaryAdvance[]
   payrollAdjustments   PayrollAdjustment[]
   payrollPayments      PayrollPayment[]
+  kpiTargets             KpiTarget[]
+  menuEngineeringResults MenuEngineeringResult[]
+  promotions             Promotion[]
+  promotionRules         PromotionRule[]
+  vouchers               Voucher[]
+  combos                 Combo[]
+  comboItems             ComboItem[]
+  orderDiscounts         OrderDiscount[]
+  subscriptions          TenantSubscription[]
+  featureFlags           FeatureFlag[]
+  supportSessions        SupportSession[]
+  saasInvoices           SaasInvoice[]
 
   @@map("tenants")
 }
@@ -170,6 +184,7 @@ model Branch {
   timesheets       Timesheet[]
   payrollRuns      PayrollRun[]
   salaryAdvances   SalaryAdvance[]
+  kpiTargets       KpiTarget[]
 
   @@unique([tenantId, code])
   @@index([tenantId])
@@ -320,6 +335,7 @@ model MenuItem {
   variants         ItemVariant[]
   optionGroups     MenuItemOptionGroup[]
   branchItemPrices BranchItemPrice[]
+  comboItems       ComboItem[]
 
   @@unique([tenantId, sku])
   @@index([tenantId])
@@ -736,6 +752,9 @@ model Order {
   status           OrderStatus @default(OPEN)
   subtotal         Decimal     @default(0) @db.Decimal(18, 0)
   discountTotal    Decimal     @default(0) @map("discount_total") @db.Decimal(18, 0)
+  manualDiscount   Decimal     @default(0) @map("manual_discount") @db.Decimal(18, 0)
+  promotionDiscount Decimal    @default(0) @map("promotion_discount") @db.Decimal(18, 0)
+  voucherId        String?     @map("voucher_id")
   discountPercent  Int?        @map("discount_percent")
   taxTotal         Decimal     @default(0) @map("tax_total") @db.Decimal(18, 0)
   grandTotal       Decimal     @default(0) @map("grand_total") @db.Decimal(18, 0)
@@ -760,6 +779,7 @@ model Order {
   voids       OrderVoidRefund[]
   printJobs   PrintJob[]
   mismatches  OfflinePriceMismatch[]
+  discounts   OrderDiscount[]
 
   @@unique([tenantId, clientOrderId])
   @@unique([tenantId, idempotencyKey])
@@ -784,6 +804,10 @@ model OrderLine {
   unitPrice    Decimal  @map("unit_price") @db.Decimal(18, 0)
   lineTotal    Decimal  @map("line_total") @db.Decimal(18, 0)
   costTotal    Decimal  @default(0) @map("cost_total") @db.Decimal(18, 4)
+  discountAmount Decimal @default(0) @map("discount_amount") @db.Decimal(18, 0)
+  priceSource  String   @default("STANDARD") @map("price_source")
+  comboId      String?  @map("combo_id")
+  comboInstanceId String? @map("combo_instance_id")
   bomSnapshot  Json?    @map("bom_snapshot")
   prepStatus   PrepStatus @default(QUEUED) @map("prep_status")
   note         String?
@@ -1809,4 +1833,348 @@ model PayrollAdjustment {
   @@unique([tenantId, payrollRunId, employeeId, period, reason])
   @@index([tenantId])
   @@map("payroll_adjustments")
+}
+
+// ===================== Bước 7 — Kinh doanh, Khuyến mãi, SaaS =====================
+
+enum KpiPeriodType {
+  DAY
+  MONTH
+}
+
+enum KpiMetric {
+  REVENUE
+  ORDERS
+  AOV
+  GROSS_PROFIT
+}
+
+enum MenuQuadrant {
+  STAR
+  PLOWHORSE
+  PUZZLE
+  DOG
+}
+
+enum PromotionType {
+  PERCENT
+  AMOUNT
+  FIXED_PRICE
+  BUY_X_GET_Y
+}
+
+enum BillingCycle {
+  MONTHLY
+  YEARLY
+}
+
+enum SubscriptionStatus {
+  TRIAL
+  ACTIVE
+  CANCELLED
+}
+
+enum SaasInvoiceStatus {
+  ISSUED
+  PAID
+  VOID
+}
+
+enum SupportSessionStatus {
+  PENDING
+  ACTIVE
+  CLOSED
+  REJECTED
+}
+
+model KpiTarget {
+  id              String        @id @default(uuid())
+  tenantId        String        @map("tenant_id")
+  branchId        String        @map("branch_id")
+  periodType      KpiPeriodType @map("period_type")
+  periodKey       String        @map("period_key")
+  metric          KpiMetric
+  targetValue     Decimal       @map("target_value") @db.Decimal(18, 2)
+  ownerEmployeeId String?       @map("owner_employee_id")
+  createdById     String        @map("created_by")
+  createdAt       DateTime      @default(now()) @map("created_at")
+  updatedAt       DateTime      @updatedAt @map("updated_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+  branch Branch @relation(fields: [branchId], references: [id])
+
+  @@unique([tenantId, branchId, periodType, periodKey, metric])
+  @@index([tenantId])
+  @@index([tenantId, branchId, periodKey])
+  @@map("kpi_targets")
+}
+
+model MenuEngineeringResult {
+  id         String       @id @default(uuid())
+  tenantId   String       @map("tenant_id")
+  branchId   String?      @map("branch_id")
+  periodKey  String       @map("period_key")
+  menuItemId String       @map("menu_item_id")
+  itemName   String       @map("item_name")
+  qtySold    Int          @map("qty_sold")
+  revenue    Decimal      @db.Decimal(18, 0)
+  cost       Decimal      @db.Decimal(18, 2)
+  unitMargin Decimal      @map("unit_margin") @db.Decimal(18, 2)
+  quadrant   MenuQuadrant
+  avgQty     Decimal      @map("avg_qty") @db.Decimal(18, 4)
+  avgMargin  Decimal      @map("avg_margin") @db.Decimal(18, 2)
+  computedAt DateTime     @default(now()) @map("computed_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+
+  @@index([tenantId])
+  @@index([tenantId, periodKey])
+  @@map("menu_engineering_results")
+}
+
+model Promotion {
+  id              String        @id @default(uuid())
+  tenantId        String        @map("tenant_id")
+  code            String
+  name            String
+  type            PromotionType
+  value           Decimal       @db.Decimal(18, 2)
+  priority        Int           @default(0)
+  exclusive       Boolean       @default(false)
+  requiresVoucher Boolean       @default(false) @map("requires_voucher")
+  minSubtotal     Decimal       @default(0) @map("min_subtotal") @db.Decimal(18, 0)
+  maxDiscount     Decimal?      @map("max_discount") @db.Decimal(18, 0)
+  buyQty          Int?          @map("buy_qty")
+  getQty          Int?          @map("get_qty")
+  branchIds       Json?         @map("branch_ids")
+  orderTypes      Json?         @map("order_types")
+  daysOfWeek      Json?         @map("days_of_week")
+  startTime       String?       @map("start_time")
+  endTime         String?       @map("end_time")
+  startAt         DateTime      @map("start_at")
+  endAt           DateTime      @map("end_at")
+  isActive        Boolean       @default(true) @map("is_active")
+  createdById     String        @map("created_by")
+  createdAt       DateTime      @default(now()) @map("created_at")
+  updatedAt       DateTime      @updatedAt @map("updated_at")
+
+  tenant   Tenant          @relation(fields: [tenantId], references: [id])
+  rules    PromotionRule[]
+  vouchers Voucher[]
+
+  @@unique([tenantId, code])
+  @@index([tenantId])
+  @@index([tenantId, isActive, startAt, endAt])
+  @@map("promotions")
+}
+
+model PromotionRule {
+  id          String  @id @default(uuid())
+  tenantId    String  @map("tenant_id")
+  promotionId String  @map("promotion_id")
+  menuItemId  String? @map("menu_item_id")
+  variantId   String? @map("variant_id")
+  categoryId  String? @map("category_id")
+
+  tenant    Tenant    @relation(fields: [tenantId], references: [id])
+  promotion Promotion @relation(fields: [promotionId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId])
+  @@index([tenantId, promotionId])
+  @@map("promotion_rules")
+}
+
+model Voucher {
+  id          String    @id @default(uuid())
+  tenantId    String    @map("tenant_id")
+  promotionId String    @map("promotion_id")
+  code        String
+  batchNo     String?   @map("batch_no")
+  maxUses     Int       @default(1) @map("max_uses")
+  usedCount   Int       @default(0) @map("used_count")
+  expiresAt   DateTime? @map("expires_at")
+  isActive    Boolean   @default(true) @map("is_active")
+  createdAt   DateTime  @default(now()) @map("created_at")
+  updatedAt   DateTime  @updatedAt @map("updated_at")
+
+  tenant    Tenant    @relation(fields: [tenantId], references: [id])
+  promotion Promotion @relation(fields: [promotionId], references: [id])
+
+  @@unique([tenantId, code])
+  @@index([tenantId])
+  @@index([tenantId, promotionId])
+  @@map("vouchers")
+}
+
+model Combo {
+  id        String    @id @default(uuid())
+  tenantId  String    @map("tenant_id")
+  code      String
+  name      String
+  price     Int
+  branchIds Json?     @map("branch_ids")
+  startAt   DateTime? @map("start_at")
+  endAt     DateTime? @map("end_at")
+  isActive  Boolean   @default(true) @map("is_active")
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+
+  tenant Tenant      @relation(fields: [tenantId], references: [id])
+  items  ComboItem[]
+
+  @@unique([tenantId, code])
+  @@index([tenantId])
+  @@map("combos")
+}
+
+model ComboItem {
+  id         String  @id @default(uuid())
+  tenantId   String  @map("tenant_id")
+  comboId    String  @map("combo_id")
+  menuItemId String  @map("menu_item_id")
+  variantId  String? @map("variant_id")
+  qty        Int     @default(1)
+  sortOrder  Int     @default(0) @map("sort_order")
+
+  tenant   Tenant   @relation(fields: [tenantId], references: [id])
+  combo    Combo    @relation(fields: [comboId], references: [id], onDelete: Cascade)
+  menuItem MenuItem @relation(fields: [menuItemId], references: [id])
+
+  @@index([tenantId])
+  @@index([tenantId, comboId])
+  @@map("combo_items")
+}
+
+model OrderDiscount {
+  id             String   @id @default(uuid())
+  tenantId       String   @map("tenant_id")
+  orderId        String   @map("order_id")
+  promotionId    String?  @map("promotion_id")
+  voucherId      String?  @map("voucher_id")
+  name           String
+  amount         Decimal  @db.Decimal(18, 0)
+  allocationJson Json?    @map("allocation_json")
+  createdAt      DateTime @default(now()) @map("created_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+  order  Order  @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId])
+  @@index([tenantId, orderId])
+  @@index([tenantId, promotionId])
+  @@map("order_discounts")
+}
+
+model SaasPlan {
+  id            String   @id @default(uuid())
+  code          String   @unique
+  name          String
+  priceMonthly  Decimal  @map("price_monthly") @db.Decimal(18, 0)
+  priceYearly   Decimal  @map("price_yearly") @db.Decimal(18, 0)
+  maxBranches   Int?     @map("max_branches")
+  maxPosDevices Int?     @map("max_pos_devices")
+  featuresJson  Json     @map("features_json")
+  trialDays     Int      @default(14) @map("trial_days")
+  graceDays     Int      @default(7) @map("grace_days")
+  sortOrder     Int      @default(0) @map("sort_order")
+  isActive      Boolean  @default(true) @map("is_active")
+  createdAt     DateTime @default(now()) @map("created_at")
+  updatedAt     DateTime @updatedAt @map("updated_at")
+
+  subscriptions TenantSubscription[]
+  featureFlags  FeatureFlag[]
+
+  @@map("saas_plans")
+}
+
+model TenantSubscription {
+  id           String             @id @default(uuid())
+  tenantId     String             @map("tenant_id")
+  planId       String             @map("plan_id")
+  billingCycle BillingCycle       @map("billing_cycle")
+  status       SubscriptionStatus
+  price        Decimal            @db.Decimal(18, 0)
+  startAt      DateTime           @map("start_at")
+  endAt        DateTime           @map("end_at")
+  graceDays    Int                @map("grace_days")
+  isCurrent    Boolean            @default(true) @map("is_current")
+  cancelledAt  DateTime?          @map("cancelled_at")
+  note         String?
+  createdById  String?            @map("created_by")
+  createdAt    DateTime           @default(now()) @map("created_at")
+  updatedAt    DateTime           @updatedAt @map("updated_at")
+
+  tenant   Tenant        @relation(fields: [tenantId], references: [id])
+  plan     SaasPlan      @relation(fields: [planId], references: [id])
+  invoices SaasInvoice[]
+
+  @@index([tenantId])
+  @@index([tenantId, isCurrent])
+  @@map("tenant_subscriptions")
+}
+
+model FeatureFlag {
+  id          String   @id @default(uuid())
+  tenantId    String?  @map("tenant_id")
+  planId      String?  @map("plan_id")
+  featureCode String   @map("feature_code")
+  enabled     Boolean
+  updatedById String?  @map("updated_by")
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  tenant Tenant?   @relation(fields: [tenantId], references: [id])
+  plan   SaasPlan? @relation(fields: [planId], references: [id])
+
+  @@unique([tenantId, featureCode])
+  @@unique([planId, featureCode])
+  @@index([tenantId])
+  @@map("feature_flags")
+}
+
+model SupportSession {
+  id               String               @id @default(uuid())
+  tenantId         String               @map("tenant_id")
+  requestedById    String               @map("requested_by")
+  requestedByEmail String               @map("requested_by_email")
+  reason           String
+  durationMinutes  Int                  @map("duration_minutes")
+  status           SupportSessionStatus @default(PENDING)
+  approvedById     String?              @map("approved_by")
+  approvedAt       DateTime?            @map("approved_at")
+  expiresAt        DateTime?            @map("expires_at")
+  closedById       String?              @map("closed_by")
+  closedAt         DateTime?            @map("closed_at")
+  createdAt        DateTime             @default(now()) @map("created_at")
+  updatedAt        DateTime             @updatedAt @map("updated_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+
+  @@index([tenantId])
+  @@index([tenantId, status])
+  @@map("support_sessions")
+}
+
+model SaasInvoice {
+  id             String            @id @default(uuid())
+  tenantId       String            @map("tenant_id")
+  subscriptionId String            @map("subscription_id")
+  invoiceNo      String            @unique @map("invoice_no")
+  periodStart    DateTime          @map("period_start")
+  periodEnd      DateTime          @map("period_end")
+  amount         Decimal           @db.Decimal(18, 0)
+  status         SaasInvoiceStatus @default(ISSUED)
+  issuedAt       DateTime          @default(now()) @map("issued_at")
+  paidAt         DateTime?         @map("paid_at")
+  method         String?
+  note           String?
+  createdAt      DateTime          @default(now()) @map("created_at")
+  updatedAt      DateTime          @updatedAt @map("updated_at")
+
+  tenant       Tenant             @relation(fields: [tenantId], references: [id])
+  subscription TenantSubscription @relation(fields: [subscriptionId], references: [id])
+
+  @@index([tenantId])
+  @@index([tenantId, status])
+  @@map("saas_invoices")
 }

@@ -10,6 +10,7 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../core/audit/audit.service';
 import { AuthService } from '../core/auth/auth.service';
+import { EntitlementsService } from '../saas/entitlements.service';
 import { AuthUser, SALARY_VIEW_ROLES } from '../../common/types';
 import { assertBranchAccess, scopedBranchIds } from '../../common/branch-scope';
 import { toNumber } from '../../common/money';
@@ -66,6 +67,7 @@ export class HrmService {
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
     private readonly auth: AuthService,
+    private readonly entitlements: EntitlementsService,
   ) {}
 
   private assertSalaryView(user: AuthUser) {
@@ -438,6 +440,7 @@ export class HrmService {
     const tenant = await this.prisma.tenant.findUnique({ where: { code: dto.tenantCode } });
     if (!tenant) throw new UnauthorizedException('Mã thương hiệu không hợp lệ');
     await this.auth.assertRegisteredDevice(tenant.id, dto.branchId, dto.deviceId, dto.deviceToken);
+    await this.entitlements.assertPublicWrite(tenant.id, 'HRM');
     let employeeId = dto.employeeId;
     if (dto.method === 'QR') {
       const profile = await this.prisma.employeeProfile.findFirst({

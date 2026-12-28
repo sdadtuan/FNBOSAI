@@ -4,12 +4,14 @@ import { AuditService } from '../audit/audit.service';
 import { AuthUser } from '../../../common/types';
 import { scopedBranchIds } from '../../../common/branch-scope';
 import { CreateBranchDto, UpdateBranchDto } from './dto';
+import { EntitlementsService } from '../../saas/entitlements.service';
 
 @Injectable()
 export class BranchesService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
+    private readonly entitlements: EntitlementsService,
   ) {}
 
   async list(user: AuthUser) {
@@ -36,6 +38,7 @@ export class BranchesService {
   }
 
   async create(user: AuthUser, dto: CreateBranchDto) {
+    await this.entitlements.assertCanAdd(user.tenantId, 'BRANCH');
     const branch = await this.prisma.branch.create({
       data: {
         tenantId: user.tenantId,
@@ -65,6 +68,9 @@ export class BranchesService {
 
   async update(user: AuthUser, id: string, dto: UpdateBranchDto) {
     const before = await this.get(user, id);
+    if (dto.status === 'ACTIVE' && before.status !== 'ACTIVE') {
+      await this.entitlements.assertCanAdd(user.tenantId, 'BRANCH');
+    }
     const branch = await this.prisma.branch.update({
       where: { id: before.id },
       data: dto,

@@ -55,8 +55,12 @@ type Order = {
   orderNo: string;
   clientOrderId?: string;
   status: string;
+  subtotal?: number;
+  discountTotal?: number;
   grandTotal: number;
   orderType: string;
+  voucherId?: string | null;
+  discounts?: { id: string; name: string; amount: number }[];
   lines: {
     id: string;
     itemName: string;
@@ -66,9 +70,14 @@ type Order = {
     menuItemId: string;
     variantId: string | null;
     unitPrice: number;
+    comboId?: string | null;
+    comboInstanceId?: string | null;
+    note?: string | null;
     options: { optionId: string; nameSnapshot: string }[];
   }[];
 };
+type ComboOption = { id: string; name: string; price: number; items: { qty: number; menuItem: { name: string } }[] };
+type ComboPick = { key: string; comboId: string; name: string; price: number };
 
 const DENOMS = [500000, 200000, 100000, 50000, 20000, 10000, 5000, 2000, 1000];
 
@@ -105,6 +114,11 @@ export default function PosPage() {
   const [activeOrderId, setActiveOrderId] = useState<string | null>(null);
   const recalledOrderId = activeOrderId;
   const [stockWarn, setStockWarn] = useState<{ name: string; qtyBase: number; minQty: number }[]>([]);
+  const [combos, setCombos] = useState<ComboOption[]>([]);
+  const [comboPicks, setComboPicks] = useState<ComboPick[]>([]);
+  const [comboOpen, setComboOpen] = useState(false);
+  const [voucherCode, setVoucherCode] = useState('');
+  const [quote, setQuote] = useState<Order | null>(null);
   const deviceId = typeof window !== 'undefined' ? getDeviceId() : 'ssr';
 
   const persistCart = useCallback(
@@ -184,6 +198,8 @@ export default function PosPage() {
           `/pos/branches/${branchId}/stock-warnings`,
         );
         setStockWarn(warns);
+        // Combos are a PROMOTIONS feature; a disabled module simply hides the picker.
+        api<ComboOption[]>(`/combos?branchId=${branchId}&active=1`).then(setCombos).catch(() => setCombos([]));
       } catch {
         const cached = await readMenu<Menu>(user.tenantId, branchId, deviceId);
         if (cached) {
@@ -205,11 +221,82 @@ export default function PosPage() {
   }, [branchId, deviceId, refreshPending, syncQueue, user]);
 
   const items = menu?.categories.find((c) => c.id === catId)?.items ?? [];
-  const subtotal = cart.reduce((s, l) => s + l.unitPrice * l.qty, 0);
+  const subtotal = cart.reduce((s, l) => s + l.unitPrice * l.qty, 0) + comboPicks.reduce((s, c) => s + c.price, 0);
   const vatPercent = menu?.pricing?.vatPercent ?? 8;
   const roundingUnit = menu?.pricing?.roundingUnit ?? 1000;
   const tax = Math.round(subtotal * (vatPercent / 100));
   const grand = Math.round((subtotal + tax) / roundingUnit) * roundingUnit;
+  const payable = quote ? Number(quote.grandTotal) : grand;
+
+  useEffect(() => {
+    setQuote(null);
+  }, [cart, comboPicks, voucherCode, orderType]);
+
+  /**
+   * Pushes the cart (lines, combos, voucher) to the server order so promotions are priced by the
+   * server engine (BR-03/BR-04). Returns the order id.
+   */
+  async function syncServerOrder(): Promise<string> {
+    const apiLines = cart.map((l) => ({ menuItemId: l.menuItemId, variantId: l.variantId, optionIds: l.optionIds, qty: l.qty }));
+    let orderId = activeOrderId;
+    if (orderId) {
+      if (apiLines.length) {
+        await api(`/pos/orders/${orderId}/lines/replace`, { method: 'POST', body: JSON.stringify({ lines: apiLines }) });
+      } else {
+        const current = await api<Order>(`/pos/orders/${orderId}`);
+        for (const line of current.lines) {
+          await api(`/pos/orders/${orderId}/lines/${line.id}`, { method: 'DELETE' }).catch(() => undefined);
+        }
+      }
+    } else {
+      const order = await api<Order>('/pos/orders', {
+        method: 'POST',
+        body: JSON.stringify({ branchId, orderType, clientOrderId: cartKey, idempotencyKey: cartKey, lines: apiLines }),
+      });
+      orderId = order.id;
+      setActiveOrderId(orderId);
+    }
+    for (const pick of comboPicks) {
+      await api(`/pos/orders/${orderId}/combos`, { method: 'POST', body: JSON.stringify({ comboId: pick.comboId }) });
+    }
+    const code = voucherCode.trim().toUpperCase();
+    if (code) {
+      await api(`/pos/orders/${orderId}/voucher`, { method: 'POST', body: JSON.stringify({ code }) });
+    } else {
+      const current = await api<Order>(`/pos/orders/${orderId}`);
+      if (current.voucherId) await api(`/pos/orders/${orderId}/voucher`, { method: 'DELETE' });
+      else await api(`/pos/orders/${orderId}/reprice`, { method: 'POST' });
+    }
+    return orderId;
+  }
+
+  async function previewPromotions() {
+    if (!cart.length && !comboPicks.length) return null;
+    const orderId = await syncServerOrder();
+    const order = await api<Order>(`/pos/orders/${orderId}`);
+    setQuote(order);
+    return order;
+  }
+
+  async function openPayment() {
+    setMsg('');
+    let total = grand;
+    if (online) {
+      try {
+        const order = await previewPromotions();
+        if (order) total = Number(order.grandTotal);
+      } catch (err) {
+        setMsg(err instanceof Error ? err.message : 'Không tính được khuyến mãi');
+        return;
+      }
+    } else if (comboPicks.length || voucherCode.trim()) {
+      setMsg('Combo và voucher cần kết nối mạng; hãy bỏ combo/voucher để bán offline.');
+      return;
+    }
+    setCashTendered(total);
+    setQrAmount(0);
+    setPayOpen(true);
+  }
 
   function openPicker(item: Item) {
     if (!item.isAvailable) return;
@@ -263,7 +350,7 @@ export default function PosPage() {
   }
 
   async function checkout(offlineCash = false) {
-    if (!user || !cart.length || paying) return;
+    if (!user || (!cart.length && !comboPicks.length) || paying) return;
     setPaying(true);
     const clientOrderId = cartKey;
     const idempotencyKey = cartKey;
@@ -276,6 +363,11 @@ export default function PosPage() {
       unitPrice: l.unitPrice,
     }));
     if (!online || offlineCash) {
+      if (comboPicks.length || voucherCode.trim()) {
+        setPaying(false);
+        setMsg('Combo và voucher cần kết nối mạng; hãy bỏ combo/voucher để bán offline.');
+        return;
+      }
       const bill: OfflineBill = {
         idempotencyKey,
         clientOrderId,
@@ -341,23 +433,7 @@ export default function PosPage() {
       setPaying(false);
       return;
     }
-    const apiLines = lines.map(({ name: _n, unitPrice: _p, ...rest }) => rest);
-    let orderId = activeOrderId;
-    if (orderId) {
-      await api(`/pos/orders/${orderId}/lines/replace`, { method: 'POST', body: JSON.stringify({ lines: apiLines }) });
-    } else {
-      const order = await api<Order>('/pos/orders', {
-        method: 'POST',
-        body: JSON.stringify({
-          branchId,
-          orderType,
-          clientOrderId,
-          idempotencyKey,
-          lines: apiLines,
-        }),
-      });
-      orderId = order.id;
-    }
+    const orderId = await syncServerOrder();
     const fresh = await api<Order>(`/pos/orders/${orderId}`);
     const payments = [];
     if (qrAmount > 0) payments.push({ method: 'BANK_QR', amount: qrAmount, referenceNo: 'MANUAL' });
@@ -368,6 +444,8 @@ export default function PosPage() {
       body: JSON.stringify({ idempotencyKey: `${idempotencyKey}:pay`, payments, clientGrandTotal: Number(fresh.grandTotal) }),
     });
     await persistCart([]);
+    setComboPicks([]);
+    setVoucherCode('');
     setActiveOrderId(null);
     setCartKey(crypto.randomUUID());
     setPayOpen(false);
@@ -376,40 +454,12 @@ export default function PosPage() {
   }
 
   async function holdCart() {
-    if (!cart.length) return;
-    let orderId = activeOrderId;
-    if (orderId) {
-      await api(`/pos/orders/${orderId}/lines/replace`, {
-        method: 'POST',
-        body: JSON.stringify({
-          lines: cart.map((line) => ({
-            menuItemId: line.menuItemId,
-            variantId: line.variantId,
-            optionIds: line.optionIds,
-            qty: line.qty,
-          })),
-        }),
-      });
-    } else {
-      const order = await api<Order>('/pos/orders', {
-        method: 'POST',
-        body: JSON.stringify({
-          branchId,
-          orderType,
-          clientOrderId: crypto.randomUUID(),
-          idempotencyKey: crypto.randomUUID(),
-          lines: cart.map((l) => ({
-            menuItemId: l.menuItemId,
-            variantId: l.variantId,
-            optionIds: l.optionIds,
-            qty: l.qty,
-          })),
-        }),
-      });
-      orderId = order.id;
-    }
+    if (!cart.length && !comboPicks.length) return;
+    const orderId = await syncServerOrder();
     const heldOrder = await api<Order>(`/pos/orders/${orderId}/hold`, { method: 'POST' });
     await persistCart([]);
+    setComboPicks([]);
+    setVoucherCode('');
     setActiveOrderId(null);
     setCartKey(crypto.randomUUID());
     setMsg(`Đã treo ${heldOrder.orderNo}`);
@@ -422,7 +472,16 @@ export default function PosPage() {
 
   async function recall(id: string) {
     const order = await api<Order>(`/pos/orders/${id}/recall`, { method: 'POST' });
-    const next: CartLine[] = order.lines.map((line) => ({
+    const picks = new Map<string, ComboPick>();
+    for (const line of order.lines) {
+      if (!line.comboId) continue;
+      const key = line.comboInstanceId ?? line.id;
+      const pick = picks.get(key) ?? { key, comboId: line.comboId, name: line.note ?? 'Combo', price: 0 };
+      pick.price += Number(line.lineTotal);
+      picks.set(key, pick);
+    }
+    setComboPicks([...picks.values()]);
+    const next: CartLine[] = order.lines.filter((line) => !line.comboId).map((line) => ({
       key: crypto.randomUUID(),
       menuItemId: line.menuItemId,
       variantId: line.variantId ?? '',
@@ -482,7 +541,7 @@ export default function PosPage() {
     setMsg('Đã đóng ca');
   }
 
-  const change = Math.max(0, (cashTendered || 0) - (grand - qrAmount));
+  const change = Math.max(0, (cashTendered || 0) - (payable - qrAmount));
 
   if (!user) return null;
 
@@ -560,11 +619,35 @@ export default function PosPage() {
                 <div className="font-bold">{vnd(l.unitPrice * l.qty)}</div>
               </div>
             ))}
-            <div className="mt-4 font-extrabold text-xl">Tạm tính {vnd(grand)}</div>
+            {comboPicks.map((c) => (
+              <div key={c.key} className="flex justify-between items-center py-2 border-b" style={{ borderColor: 'var(--border)' }}>
+                <div className="font-extrabold">{c.name} <span className="badge b-ok">Combo</span></div>
+                <div className="flex items-center gap-2">
+                  <b>{vnd(c.price)}</b>
+                  <button className="btn btn-ghost" style={{ padding: '4px 10px' }} onClick={() => setComboPicks(comboPicks.filter((x) => x.key !== c.key))}>✕</button>
+                </div>
+              </div>
+            ))}
+            {combos.length > 0 && (
+              <button className="btn btn-ghost w-full mt-3" onClick={() => setComboOpen(true)}>+ Thêm combo</button>
+            )}
+            <div className="flex gap-2 mt-3">
+              <input className="input" placeholder="Mã voucher" value={voucherCode} onChange={(e) => setVoucherCode(e.target.value.toUpperCase())} />
+              <button className="btn" disabled={!online || (!cart.length && !comboPicks.length)} onClick={() => previewPromotions().catch((e) => setMsg(e.message))}>Áp KM</button>
+            </div>
+            {quote?.discounts?.map((d) => (
+              <div key={d.id} className="flex justify-between text-sm font-bold mt-2" style={{ color: '#06694b' }}>
+                <span>{d.name}</span><span>-{vnd(Number(d.amount))}</span>
+              </div>
+            ))}
+            <div className="mt-4 font-extrabold text-xl">
+              {quote ? <>Phải thu {vnd(payable)}</> : <>Tạm tính {vnd(grand)}</>}
+            </div>
+            {quote && Number(quote.discountTotal) > 0 && <div className="text-sm muted">Đã giảm {vnd(Number(quote.discountTotal))} (giá KM &gt; giá chi nhánh &gt; giá chuẩn)</div>}
             <div className="grid grid-cols-2 gap-2 mt-4">
               <button className="btn" onClick={() => holdCart().catch((e) => setMsg(e.message))}>Treo đơn</button>
               <button className="btn" onClick={() => loadHeld().catch((e) => setMsg(e.message))}>Đơn treo</button>
-              <button className="btn btn-primary col-span-2" onClick={() => { setCashTendered(grand); setQrAmount(0); setPayOpen(true); }}>Thanh toán</button>
+              <button className="btn btn-primary col-span-2" onClick={() => void openPayment()}>Thanh toán</button>
             </div>
             {held.map((h) => (
               <button key={h.id} className="btn w-full mt-2" onClick={() => recall(h.id)}>{h.orderNo}</button>
@@ -661,10 +744,37 @@ export default function PosPage() {
         </div>
       )}
 
+      {comboOpen && (
+        <div className="fixed inset-0 bg-black/40 grid place-items-center p-4">
+          <div className="card p-6 w-full max-w-lg">
+            <h3 className="text-2xl font-extrabold">Chọn combo</h3>
+            <div className="grid gap-2 mt-4">
+              {combos.map((c) => (
+                <button
+                  key={c.id}
+                  className="btn justify-between"
+                  onClick={() => {
+                    setComboPicks([...comboPicks, { key: crypto.randomUUID(), comboId: c.id, name: c.name, price: Number(c.price) }]);
+                    setComboOpen(false);
+                  }}
+                >
+                  <span className="text-left">
+                    {c.name}
+                    <span className="block text-xs muted">{c.items.map((i) => `${i.qty > 1 ? `${i.qty}× ` : ''}${i.menuItem.name}`).join(' + ')}</span>
+                  </span>
+                  <b>{vnd(Number(c.price))}</b>
+                </button>
+              ))}
+            </div>
+            <button className="btn mt-4" onClick={() => setComboOpen(false)}>Đóng</button>
+          </div>
+        </div>
+      )}
+
       {payOpen && (
         <div className="fixed inset-0 bg-black/40 grid place-items-center p-4">
           <div className="card p-6 w-full max-w-lg">
-            <h3 className="text-2xl font-extrabold">Thanh toán {vnd(grand)}</h3>
+            <h3 className="text-2xl font-extrabold">Thanh toán {vnd(payable)}</h3>
             <label className="block mt-3 font-bold">Tiền mặt khách đưa</label>
             <input className="input mt-1" type="number" value={cashTendered} onChange={(e) => setCashTendered(Number(e.target.value))} />
             <label className="block mt-3 font-bold">Chuyển khoản / VietQR</label>

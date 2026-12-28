@@ -12,7 +12,20 @@ export type SessionUser = {
   tenantName: string;
   branchIds: string[];
   branchId?: string;
+  isPlatform?: boolean;
 };
+
+/** Carries the server error code (e.g. PLAN_LIMIT, FEATURE_DISABLED, SUBSCRIPTION_READ_ONLY). */
+export class ApiError extends Error {
+  code?: string;
+  data: Record<string, unknown>;
+
+  constructor(message: string, data: Record<string, unknown>) {
+    super(message);
+    this.code = typeof data.code === 'string' ? data.code : undefined;
+    this.data = data;
+  }
+}
 
 export function getToken() {
   if (typeof window === 'undefined') return null;
@@ -55,7 +68,7 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         const message = Array.isArray(data.message) ? data.message.join(', ') : data.message;
-        throw new Error(message || 'Có lỗi xảy ra');
+        throw new ApiError(message || 'Có lỗi xảy ra', data);
       }
       return data as T;
     } catch (err) {

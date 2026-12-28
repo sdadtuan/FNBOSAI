@@ -91,6 +91,10 @@ export class CreateMenuItemDto {
   @IsArray()
   @IsUUID('4', { each: true })
   optionGroupIds?: string[];
+
+  @IsOptional()
+  @IsBoolean()
+  trackStock?: boolean;
 }
 
 export class UpdateMenuItemDto {
@@ -125,6 +129,10 @@ export class UpdateMenuItemDto {
   @IsArray()
   @IsUUID('4', { each: true })
   optionGroupIds?: string[];
+
+  @IsOptional()
+  @IsBoolean()
+  trackStock?: boolean;
 }
 
 export class CreateOptionGroupDto {

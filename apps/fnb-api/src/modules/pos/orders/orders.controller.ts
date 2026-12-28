@@ -16,6 +16,7 @@ import { Roles } from '../../../common/decorators/roles.decorator';
 import { CurrentUser } from '../../../common/decorators/current-user.decorator';
 import { AuthUser, POS_SELL_ROLES } from '../../../common/types';
 import { OrdersService } from './orders.service';
+import { AddComboDto, ApplyVoucherDto } from '../promotions/dto';
 import {
   CreateOrderDto,
   DiscountDto,
@@ -140,6 +141,26 @@ export class OrdersController {
   @Post(':id/discount')
   discount(@CurrentUser() user: AuthUser, @Param('id') id: string, @Body() dto: DiscountDto) {
     return this.orders.discount(user, id, dto);
+  }
+
+  @Post(':id/reprice')
+  reprice(@CurrentUser() user: AuthUser, @Param('id') id: string) {
+    return this.orders.reprice(user, id);
+  }
+
+  @Post(':id/voucher')
+  applyVoucher(@CurrentUser() user: AuthUser, @Param('id') id: string, @Body() dto: ApplyVoucherDto) {
+    return this.orders.applyVoucher(user, id, dto.code);
+  }
+
+  @Delete(':id/voucher')
+  removeVoucher(@CurrentUser() user: AuthUser, @Param('id') id: string) {
+    return this.orders.removeVoucher(user, id);
+  }
+
+  @Post(':id/combos')
+  addCombo(@CurrentUser() user: AuthUser, @Param('id') id: string, @Body() dto: AddComboDto) {
+    return this.orders.addCombo(user, id, dto);
   }
 
   @Post(':id/pay')
