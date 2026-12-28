@@ -9,10 +9,11 @@ import { AiAnomalyService } from './ai-anomaly.service';
 import { AiBriefService } from './ai-brief.service';
 import { AiDraftsService } from './ai-drafts.service';
 import { AiBudgetService } from './ai-budget.service';
+import { AiCopilotGuard } from './ai-copilot.guard';
 import { AnomalyListQuery, AnomalyStatusDto, BriefGenerateDto, ChatDto, DraftRejectDto } from './dto';
 
 @Controller('ai-agent')
-@UseGuards(JwtAuthGuard, TenantGuard, RolesGuard)
+@UseGuards(JwtAuthGuard, TenantGuard, RolesGuard, AiCopilotGuard)
 export class AiAgentController {
   constructor(
     private readonly orchestrator: AiOrchestratorService,

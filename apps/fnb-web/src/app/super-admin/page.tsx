@@ -35,6 +35,7 @@ type Session = { id: string; status: string; reason: string; requestedByEmail: s
 type Tab = 'overview' | 'tenants' | 'plans' | 'invoices' | 'support' | 'ai';
 type AiUsageRow = {
   tenantId: string;
+  tenant: { id: string; code: string; name: string };
   _sum: { costUsd: number | null; promptTokens: number | null; completionTokens: number | null };
   _count: { _all: number };
 };
@@ -354,12 +355,12 @@ export default function SuperAdminPage() {
             <h3 className="font-extrabold text-lg">Chi phí & token AI theo tenant</h3>
             <table>
               <thead>
-                <tr><th>Tenant ID</th><th>Lượt gọi</th><th>Token vào</th><th>Token ra</th><th>Chi phí USD</th><th></th></tr>
+                <tr><th>Tenant</th><th>Lượt gọi</th><th>Token vào</th><th>Token ra</th><th>Chi phí USD</th><th></th></tr>
               </thead>
               <tbody>
                 {aiUsage.map((row) => (
                   <tr key={row.tenantId}>
-                    <td className="font-mono text-xs">{row.tenantId}</td>
+                    <td className="font-bold">{row.tenant?.name ?? '—'}<div className="text-xs muted font-mono">{row.tenant?.code ?? row.tenantId}</div></td>
                     <td>{row._count._all}</td>
                     <td>{row._sum.promptTokens ?? 0}</td>
                     <td>{row._sum.completionTokens ?? 0}</td>
@@ -375,6 +376,17 @@ export default function SuperAdminPage() {
                         }
                       >
                         Tắt AI tenant
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        onClick={() =>
+                          api(`/super-admin/ai/resume-tenant/${row.tenantId}`, { method: 'POST' })
+                            .then(() => setError('Đã mở lại AI cho tenant.'))
+                            .catch((e) => setError(e.message))
+                        }
+                      >
+                        Mở lại AI tenant
                       </button>
                       <button
                         type="button"

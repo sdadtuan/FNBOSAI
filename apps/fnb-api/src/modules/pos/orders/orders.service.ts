@@ -419,8 +419,8 @@ export class OrdersService {
           },
         },
       });
+      await this.recalcLocked(tx, user.tenantId, orderId);
     });
-    await this.recalc(user.tenantId, orderId);
     return this.get(user, orderId);
   }
 
@@ -623,7 +623,7 @@ export class OrdersService {
         return { replay: true as const, result: again.responseJson };
       }
 
-      await tx.$queryRaw`SELECT id FROM shifts WHERE id = ${order.shiftId} AND tenant_id = ${user.tenantId} FOR UPDATE`;
+      await tx.$queryRaw`SELECT id FROM shifts WHERE id = ${order.shiftId} AND tenant_id = ${user.tenantId} FOR KEY SHARE`;
       const shift = await tx.shift.findFirst({ where: { id: order.shiftId, tenantId: user.tenantId } });
       if (!shift || (shift.status !== 'OPEN' && !opts?.allowClosedShift)) {
         throw new BadRequestException('Ca đã khoá');

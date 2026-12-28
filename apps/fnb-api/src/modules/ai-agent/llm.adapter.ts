@@ -28,8 +28,9 @@ export class LlmAdapter {
         body: JSON.stringify({ model: cfg.model, messages, temperature: 0.2 }),
       });
       if (!res.ok) {
+        const err = new Error(`LLM_HTTP_${res.status}`);
         this.breaker.recordFailure();
-        throw new Error(`LLM_HTTP_${res.status}`);
+        throw err;
       }
       const json = (await res.json()) as {
         choices?: { message?: { content?: string } }[];
@@ -43,7 +44,9 @@ export class LlmAdapter {
         model: cfg.model,
       };
     } catch (err) {
-      this.breaker.recordFailure();
+      if (!(err instanceof Error && err.message.startsWith('LLM_HTTP_'))) {
+        this.breaker.recordFailure();
+      }
       throw err;
     } finally {
       clearTimeout(timer);

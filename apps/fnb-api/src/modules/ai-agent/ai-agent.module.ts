@@ -12,6 +12,7 @@ import { LlmAdapter } from './llm.adapter';
 import { AiAnomalyService } from './ai-anomaly.service';
 import { AiBriefService } from './ai-brief.service';
 import { AiDraftsService } from './ai-drafts.service';
+import { AiCopilotGuard } from './ai-copilot.guard';
 
 @Module({
   imports: [AuditModule, ReportsModule, FinanceModule, HrmModule, BusinessModule],
@@ -24,6 +25,7 @@ import { AiDraftsService } from './ai-drafts.service';
     AiAnomalyService,
     AiBriefService,
     AiDraftsService,
+    AiCopilotGuard,
   ],
   exports: [AiBudgetService, AiDraftsService, AiAnomalyService],
 })

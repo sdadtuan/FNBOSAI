@@ -1,8 +1,9 @@
 import { Injectable } from '@nestjs/common';
-import { AiUsageStatus } from '@prisma/client';
+import { AiUsageStatus, Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { EntitlementsService } from '../saas/entitlements.service';
 import { PLAN_BUDGET_USD, estimateCostUsd } from './ai-config';
+import { vnDateKey } from './ai-period';
 
 export type BudgetSnapshot = {
   aiEnabled: boolean;
@@ -39,38 +40,69 @@ export class AiBudgetService {
     });
   }
 
-  private startOfDayUtc() {
-    const d = new Date();
-    return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
+  private vnMonthKey(d = new Date()) {
+    return vnDateKey(d).slice(0, 7);
   }
 
-  private startOfMonthUtc() {
-    const d = new Date();
-    return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1));
+  /** Reset counters when VN calendar day/month rolled since last budget update. */
+  private rolloverCounters(budget: { usedTodayUsd: Prisma.Decimal; usedMonthUsd: Prisma.Decimal; updatedAt: Date }) {
+    const nowDay = vnDateKey();
+    const nowMonth = this.vnMonthKey();
+    const lastDay = vnDateKey(budget.updatedAt);
+    const lastMonth = this.vnMonthKey(budget.updatedAt);
+    let usedToday = Number(budget.usedTodayUsd);
+    let usedMonth = Number(budget.usedMonthUsd);
+    let resetAlerts = false;
+    if (lastDay !== nowDay) {
+      usedToday = 0;
+      resetAlerts = true;
+    }
+    if (lastMonth !== nowMonth) {
+      usedMonth = 0;
+      resetAlerts = true;
+    }
+    return { usedToday, usedMonth, resetAlerts };
   }
 
   async snapshot(tenantId: string): Promise<BudgetSnapshot> {
-    const budget = await this.ensureBudget(tenantId);
-    const dailyPct = Number(budget.dailyCapUsd) ? (Number(budget.usedTodayUsd) / Number(budget.dailyCapUsd)) * 100 : 0;
-    const monthlyPct = Number(budget.monthlyCapUsd) ? (Number(budget.usedMonthUsd) / Number(budget.monthlyCapUsd)) * 100 : 0;
-    const pct = Math.max(dailyPct, monthlyPct);
-    let alertLevel: BudgetSnapshot['alertLevel'] = 'none';
-    if (pct >= 100) alertLevel = '100';
-    else if (pct >= 80) alertLevel = '80';
-    else if (pct >= 50) alertLevel = '50';
-    const platformKill = await this.platformKill();
-    return {
-      aiEnabled: budget.aiEnabled,
-      platformKill,
-      dailyCapUsd: Number(budget.dailyCapUsd),
-      monthlyCapUsd: Number(budget.monthlyCapUsd),
-      usedTodayUsd: Number(budget.usedTodayUsd),
-      usedMonthUsd: Number(budget.usedMonthUsd),
-      dailyPct,
-      monthlyPct,
-      alertLevel,
-      hardBlocked: platformKill || !budget.aiEnabled || pct >= 100,
-    };
+    await this.ensureBudget(tenantId);
+    return this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT tenant_id FROM ai_tenant_budgets WHERE tenant_id = ${tenantId} FOR UPDATE`;
+      const budget = await tx.aiTenantBudget.findUniqueOrThrow({ where: { tenantId } });
+      const { usedToday, usedMonth, resetAlerts } = this.rolloverCounters(budget);
+      if (resetAlerts && (usedToday !== Number(budget.usedTodayUsd) || usedMonth !== Number(budget.usedMonthUsd))) {
+        await tx.aiTenantBudget.update({
+          where: { tenantId },
+          data: {
+            usedTodayUsd: usedToday,
+            usedMonthUsd: usedMonth,
+            alert50Sent: false,
+            alert80Sent: false,
+            alert100Sent: false,
+          },
+        });
+      }
+      const dailyPct = Number(budget.dailyCapUsd) ? (usedToday / Number(budget.dailyCapUsd)) * 100 : 0;
+      const monthlyPct = Number(budget.monthlyCapUsd) ? (usedMonth / Number(budget.monthlyCapUsd)) * 100 : 0;
+      const pct = Math.max(dailyPct, monthlyPct);
+      let alertLevel: BudgetSnapshot['alertLevel'] = 'none';
+      if (pct >= 100) alertLevel = '100';
+      else if (pct >= 80) alertLevel = '80';
+      else if (pct >= 50) alertLevel = '50';
+      const platformKill = await this.platformKill();
+      return {
+        aiEnabled: budget.aiEnabled,
+        platformKill,
+        dailyCapUsd: Number(budget.dailyCapUsd),
+        monthlyCapUsd: Number(budget.monthlyCapUsd),
+        usedTodayUsd: usedToday,
+        usedMonthUsd: usedMonth,
+        dailyPct,
+        monthlyPct,
+        alertLevel,
+        hardBlocked: platformKill || !budget.aiEnabled || pct >= 100,
+      };
+    });
   }
 
   async assertCanSpend(tenantId: string) {
@@ -96,8 +128,6 @@ export class AiBudgetService {
     toolsCalled?: string[];
   }) {
     const cost = estimateCostUsd(input.promptTokens, input.completionTokens);
-    const dayStart = this.startOfDayUtc();
-    const monthStart = this.startOfMonthUtc();
     await this.prisma.$transaction(async (tx) => {
       await tx.aiUsageLog.create({
         data: {
@@ -115,28 +145,25 @@ export class AiBudgetService {
         },
       });
       if (input.status === 'OK' || input.status === 'FALLBACK') {
+        await tx.$queryRaw`SELECT tenant_id FROM ai_tenant_budgets WHERE tenant_id = ${input.tenantId} FOR UPDATE`;
         const budget = await tx.aiTenantBudget.findUniqueOrThrow({ where: { tenantId: input.tenantId } });
-        const usedToday = Number(budget.usedTodayUsd) + cost;
-        const usedMonth = Number(budget.usedMonthUsd) + cost;
-        const dailyPct = Number(budget.dailyCapUsd) ? usedToday / Number(budget.dailyCapUsd) : 0;
-        const monthlyPct = Number(budget.monthlyCapUsd) ? usedMonth / Number(budget.monthlyCapUsd) : 0;
+        const { usedToday, usedMonth, resetAlerts } = this.rolloverCounters(budget);
+        const nextToday = usedToday + cost;
+        const nextMonth = usedMonth + cost;
+        const dailyPct = Number(budget.dailyCapUsd) ? nextToday / Number(budget.dailyCapUsd) : 0;
+        const monthlyPct = Number(budget.monthlyCapUsd) ? nextMonth / Number(budget.monthlyCapUsd) : 0;
         await tx.aiTenantBudget.update({
           where: { tenantId: input.tenantId },
           data: {
-            usedTodayUsd: usedToday,
-            usedMonthUsd: usedMonth,
-            alert50Sent: budget.alert50Sent || dailyPct >= 0.5 || monthlyPct >= 0.5,
-            alert80Sent: budget.alert80Sent || dailyPct >= 0.8 || monthlyPct >= 0.8,
-            alert100Sent: budget.alert100Sent || dailyPct >= 1 || monthlyPct >= 1,
+            usedTodayUsd: nextToday,
+            usedMonthUsd: nextMonth,
+            alert50Sent: resetAlerts ? dailyPct >= 0.5 || monthlyPct >= 0.5 : budget.alert50Sent || dailyPct >= 0.5 || monthlyPct >= 0.5,
+            alert80Sent: resetAlerts ? dailyPct >= 0.8 || monthlyPct >= 0.8 : budget.alert80Sent || dailyPct >= 0.8 || monthlyPct >= 0.8,
+            alert100Sent: resetAlerts ? dailyPct >= 1 || monthlyPct >= 1 : budget.alert100Sent || dailyPct >= 1 || monthlyPct >= 1,
           },
         });
       }
     });
     return cost;
-  }
-
-  async resetDailyCountersIfNeeded(tenantId: string) {
-    // Lightweight: counters reset when day/month key changes via updatedAt comparison omitted — tests set caps explicitly.
-    void tenantId;
   }
 }

@@ -3,31 +3,31 @@ import { AiBriefPeriodType, Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuthUser } from '../../common/types';
 import { AiToolsService } from './ai-tools.service';
-import { AiAnomalyService } from './ai-anomaly.service';
+import { assertBriefBranch, briefListBranchFilter } from './ai-access';
+import { vnDateKey } from './ai-period';
 
 @Injectable()
 export class AiBriefService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly tools: AiToolsService,
-    private readonly anomalies: AiAnomalyService,
   ) {}
 
-  private today() {
-    return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Ho_Chi_Minh' }).format(new Date());
-  }
-
   async generate(user: AuthUser, periodType: AiBriefPeriodType = 'DAILY', branchId?: string) {
-    const today = this.today();
+    assertBriefBranch(user, branchId);
+    const today = vnDateKey();
     const from =
       periodType === 'WEEKLY'
-        ? new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Ho_Chi_Minh' }).format(new Date(Date.now() - 6 * 86_400_000))
+        ? vnDateKey(new Date(Date.now() - 6 * 86_400_000))
         : today;
+    const scope = branchId ?? undefined;
     const [rev, top, cash, openAlerts] = await Promise.all([
-      this.tools.run(user, 'revenue', branchId, from, today),
-      this.tools.run(user, 'top_items', branchId, from, today),
-      this.tools.run(user, 'cash', branchId, from, today),
-      this.prisma.aiAnomalyAlert.count({ where: { tenantId: user.tenantId, status: 'OPEN', ...(branchId ? { branchId } : {}) } }),
+      this.tools.run(user, 'revenue', scope, from, today),
+      this.tools.run(user, 'top_items', scope, from, today),
+      this.tools.run(user, 'cash', scope, from, today),
+      this.prisma.aiAnomalyAlert.count({
+        where: { tenantId: user.tenantId, status: 'OPEN', ...(branchId ? { branchId } : briefListBranchFilter(user)) },
+      }),
     ]);
 
     const actions: string[] = [];
@@ -53,7 +53,7 @@ export class AiBriefService {
         tenantId: user.tenantId,
         branchId: branchId ?? null,
         periodType,
-        periodStart: new Date(`${from}T00:00:00.000Z`),
+        periodStart: new Date(`${from}T00:00:00+07:00`),
         contentMd,
         metricsJson: { revenue: rev.data, topItems: top.data, cash: cash.data, openAlerts } as Prisma.InputJsonValue,
         channels: ['DASHBOARD'],
@@ -73,14 +73,37 @@ export class AiBriefService {
       // Outbox failures must not block brief generation.
     }
 
-    return brief;
+    return this.toView(brief);
   }
 
-  list(user: AuthUser, periodType?: AiBriefPeriodType) {
-    return this.prisma.aiBrief.findMany({
-      where: { tenantId: user.tenantId, ...(periodType ? { periodType } : {}) },
+  private toView(brief: {
+    id: string;
+    periodType: AiBriefPeriodType;
+    periodStart: Date;
+    contentMd: string;
+    metricsJson: Prisma.JsonValue;
+    branchId: string | null;
+    createdAt: Date;
+  }) {
+    const headline = brief.contentMd.split('\n')[0]?.replace(/^#\s*/, '') ?? 'Bản tin vận hành';
+    return {
+      ...brief,
+      headline,
+      summaryText: brief.contentMd,
+    };
+  }
+
+  async list(user: AuthUser, periodType?: AiBriefPeriodType) {
+    const branchFilter = briefListBranchFilter(user);
+    const rows = await this.prisma.aiBrief.findMany({
+      where: {
+        tenantId: user.tenantId,
+        ...(periodType ? { periodType } : {}),
+        ...branchFilter,
+      },
       orderBy: { createdAt: 'desc' },
       take: 20,
     });
+    return rows.map((b) => this.toView(b));
   }
 }

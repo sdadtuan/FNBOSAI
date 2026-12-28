@@ -29,7 +29,16 @@ type Anomaly = {
   metricValue: number;
   baselineValue: number;
 };
-type Brief = { id: string; periodType: string; periodKey: string; headline: string; summaryText: string; createdAt: string };
+type Brief = {
+  id: string;
+  periodType: string;
+  periodStart: string;
+  contentMd: string;
+  headline?: string;
+  summaryText?: string;
+  metricsJson?: unknown;
+  createdAt: string;
+};
 type Draft = { id: string; draftType: string; status: string; reason: string; expiresAt: string };
 
 export default function AiAdminPage() {
@@ -103,33 +112,58 @@ export default function AiAdminPage() {
   }
 
   async function scanAnomalies() {
+    if (readOnly) return;
     setError('');
-    await api('/ai-agent/anomalies/scan', { method: 'POST' });
-    await loadAnomalies();
+    try {
+      await api('/ai-agent/anomalies/scan', { method: 'POST' });
+      await loadAnomalies();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Không quét được cảnh báo');
+    }
   }
 
   async function resolveAnomaly(id: string, status: 'RESOLVED' | 'ACKNOWLEDGED') {
-    await api(`/ai-agent/anomalies/${id}/status`, { method: 'PUT', body: JSON.stringify({ status }) });
-    await loadAnomalies();
+    if (readOnly) return;
+    setError('');
+    try {
+      await api(`/ai-agent/anomalies/${id}/status`, { method: 'PUT', body: JSON.stringify({ status }) });
+      await loadAnomalies();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Không cập nhật được cảnh báo');
+    }
   }
 
   async function genBrief(periodType: 'DAILY' | 'WEEKLY') {
     if (readOnly) return;
-    await api('/ai-agent/briefs/generate', { method: 'POST', body: JSON.stringify({ periodType }) });
-    await loadBriefs();
+    setError('');
+    try {
+      await api('/ai-agent/briefs/generate', { method: 'POST', body: JSON.stringify({ periodType }) });
+      await loadBriefs();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Không tạo được bản tin');
+    }
   }
 
   async function approveDraft(id: string) {
     if (readOnly) return;
-    await api(`/ai-agent/drafts/${id}/approve`, { method: 'POST', body: JSON.stringify({ note: 'Duyệt trên web' }) });
-    await loadDrafts();
+    setError('');
+    try {
+      await api(`/ai-agent/drafts/${id}/approve`, { method: 'POST', body: JSON.stringify({ note: 'Duyệt trên web' }) });
+      await loadDrafts();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Không duyệt được đề xuất');
+    }
   }
 
   async function rejectDraft(id: string) {
     if (readOnly) return;
-    const note = 'Từ chối trên web';
-    await api(`/ai-agent/drafts/${id}/reject`, { method: 'POST', body: JSON.stringify({ note }) });
-    await loadDrafts();
+    setError('');
+    try {
+      await api(`/ai-agent/drafts/${id}/reject`, { method: 'POST', body: JSON.stringify({ note: 'Từ chối trên web' }) });
+      await loadDrafts();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Không từ chối được đề xuất');
+    }
   }
 
   const budgetBadge =
@@ -211,7 +245,7 @@ export default function AiAdminPage() {
       {tab === 'anomalies' && (
         <section className="card p-6">
           <div className="flex gap-2 mb-4">
-            <button type="button" className="btn btn-primary" onClick={() => void scanAnomalies()}>Quét cảnh báo</button>
+            <button type="button" className="btn btn-primary" disabled={readOnly} onClick={() => void scanAnomalies()}>Quét cảnh báo</button>
           </div>
           <table>
             <thead><tr><th>Mức</th><th>Loại</th><th>Diễn giải</th><th></th></tr></thead>
@@ -223,7 +257,7 @@ export default function AiAdminPage() {
                   <td>{a.explanation}<div className="text-xs muted">So với nền {a.baselineValue} · đo {a.metricValue}</div></td>
                   <td>
                     {a.status === 'OPEN' ? (
-                      <button type="button" className="btn" onClick={() => void resolveAnomaly(a.id, 'RESOLVED')}>Đã xử lý</button>
+                      <button type="button" className="btn" disabled={readOnly} onClick={() => void resolveAnomaly(a.id, 'RESOLVED')}>Đã xử lý</button>
                     ) : (
                       <span className="muted">{a.status}</span>
                     )}
@@ -243,13 +277,17 @@ export default function AiAdminPage() {
             <button type="button" className="btn" disabled={readOnly} onClick={() => void genBrief('WEEKLY')}>Tạo bản tin tuần</button>
           </div>
           <div className="space-y-4">
-            {briefs.map((b) => (
+            {briefs.map((b) => {
+              const headline = b.headline ?? b.contentMd.split('\n')[0]?.replace(/^#\s*/, '') ?? 'Bản tin';
+              const body = b.summaryText ?? b.contentMd;
+              const periodLabel = b.periodStart ? new Date(b.periodStart).toLocaleDateString('vi-VN') : '';
+              return (
               <article key={b.id} className="p-4 rounded-xl" style={{ background: 'var(--surface-2)' }}>
-                <div className="font-extrabold">{b.headline}</div>
-                <div className="text-xs muted mb-2">{b.periodType} · {b.periodKey}</div>
-                <p className="whitespace-pre-wrap text-sm">{b.summaryText}</p>
+                <div className="font-extrabold">{headline}</div>
+                <div className="text-xs muted mb-2">{b.periodType} · {periodLabel}</div>
+                <p className="whitespace-pre-wrap text-sm">{body}</p>
               </article>
-            ))}
+            );})}
             {!briefs.length && <p className="muted">Chưa có bản tin — tạo mới để tổng hợp doanh thu, điểm nóng và việc cần làm.</p>}
           </div>
         </section>

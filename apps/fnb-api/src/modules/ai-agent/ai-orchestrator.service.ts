@@ -4,7 +4,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { AuthUser } from '../../common/types';
 import { EntitlementsService } from '../saas/entitlements.service';
 import { maskPii } from './pii-mask';
-import { assertCopilotRole } from './ai-access';
+import { assertCopilotRole, resolveBranchScope } from './ai-access';
 import { AiBudgetService } from './ai-budget.service';
 import { AiToolsService, AiToolResult } from './ai-tools.service';
 import { pickTools } from './ai-intent';
@@ -44,6 +44,18 @@ export class AiOrchestratorService {
     const maskedUser = maskPii(input.message.trim());
     if (!maskedUser) throw new BadRequestException('Tin nhắn trống');
 
+    let conversationBranchId: string | null = null;
+    if (input.branchId) {
+      const branch = await this.prisma.branch.findFirst({
+        where: { id: input.branchId, tenantId: user.tenantId },
+      });
+      if (!branch) throw new BadRequestException('Chi nhánh không hợp lệ');
+      resolveBranchScope(user, input.branchId);
+      conversationBranchId = input.branchId;
+    }
+
+    const toolBranchScope = resolveBranchScope(user, input.branchId);
+
     let conversationId = input.conversationId;
     if (conversationId) {
       const conv = await this.prisma.aiConversation.findFirst({
@@ -55,7 +67,7 @@ export class AiOrchestratorService {
         data: {
           tenantId: user.tenantId,
           userId: user.sub,
-          branchId: input.branchId ?? null,
+          branchId: conversationBranchId,
           title: maskedUser.slice(0, 80),
         },
       });
@@ -72,7 +84,7 @@ export class AiOrchestratorService {
     const toolResults: AiToolResult[] = [];
     for (const name of toolNames) {
       try {
-        toolResults.push(await this.tools.run(user, name, input.branchId, range.from, range.to));
+        toolResults.push(await this.tools.run(user, name, toolBranchScope, range.from, range.to));
       } catch {
         toolResults.push({ tool: name, hasData: false, summary: 'Bạn không có quyền xem loại số liệu này.', data: null, sources: [] });
       }
@@ -92,7 +104,7 @@ export class AiOrchestratorService {
         completionTokens = Math.max(20, answer.length / 4);
       } else {
         const system = 'Bạn là trợ lý vận hành F&B. Chỉ dùng số liệu trong phần TOOL, không suy đoán. Trả lời tiếng Việt ngắn gọn.';
-        const toolBlock = toolResults.map((t) => `[${t.tool}] ${t.summary}`).join('\n');
+        const toolBlock = maskPii(toolResults.map((t) => `[${t.tool}] ${t.summary}`).join('\n'));
         const llm = await this.llm.complete([
           { role: 'system', content: system },
           { role: 'user', content: `${maskedUser}\n\nTOOL:\n${toolBlock}` },

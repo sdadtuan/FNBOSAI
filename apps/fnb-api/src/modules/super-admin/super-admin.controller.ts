@@ -189,12 +189,21 @@ export class SuperAdminController {
   }
 
   @Get('ai/usage')
-  aiUsage() {
-    return this.prisma.aiUsageLog.groupBy({
+  async aiUsage() {
+    const grouped = await this.prisma.aiUsageLog.groupBy({
       by: ['tenantId'],
       _sum: { costUsd: true, promptTokens: true, completionTokens: true },
       _count: { _all: true },
     });
+    const tenants = await this.prisma.tenant.findMany({
+      where: { id: { in: grouped.map((g) => g.tenantId) } },
+      select: { id: true, code: true, name: true },
+    });
+    const byId = new Map(tenants.map((t) => [t.id, t]));
+    return grouped.map((g) => ({
+      ...g,
+      tenant: byId.get(g.tenantId) ?? { id: g.tenantId, code: '?', name: 'Unknown' },
+    }));
   }
 
   @Patch('ai/budgets/:tenantId')
@@ -219,6 +228,23 @@ export class SuperAdminController {
       entityType: 'AiTenantBudget',
       entityId: tenantId,
       afterJson: body,
+    });
+    return row;
+  }
+
+  @Post('ai/resume-tenant/:tenantId')
+  async resumeTenantAi(@CurrentUser() admin: AuthUser, @Param('tenantId', ParseUUIDPipe) tenantId: string) {
+    await this.aiBudget.ensureBudget(tenantId);
+    const row = await this.prisma.aiTenantBudget.update({
+      where: { tenantId },
+      data: { aiEnabled: true, killSwitchById: null },
+    });
+    await this.audit.append({
+      tenantId,
+      actorId: admin.sub,
+      action: 'AI_RESUME_TENANT',
+      entityType: 'AiTenantBudget',
+      entityId: tenantId,
     });
     return row;
   }
