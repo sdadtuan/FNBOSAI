@@ -125,7 +125,7 @@ export default function ReportsPage() {
               ))}
             </section>
           )}
-          {data.cash && (
+          {data.cash !== null && (
             <section className="card p-5">
               <h2 className="font-extrabold mb-3">Đối soát quỹ</h2>
               {data.cash.shifts.map((s) => (

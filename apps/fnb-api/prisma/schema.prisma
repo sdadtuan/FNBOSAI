@@ -60,6 +60,8 @@ model Tenant {
   allowNegativeStock Boolean @default(true) @map("allow_negative_stock")
   costingMethod CostingMethod @default(WEIGHTED_AVG) @map("costing_method")
   isPlatform Boolean      @default(false) @map("is_platform")
+  /// When true on the platform tenant only: AI Copilot disabled for every tenant (FN-2108).
+  aiGlobalKillSwitch Boolean @default(false) @map("ai_global_kill_switch")
   createdAt DateTime     @default(now()) @map("created_at")
   updatedAt DateTime     @updatedAt @map("updated_at")
 
@@ -141,6 +143,13 @@ model Tenant {
   featureFlags           FeatureFlag[]
   supportSessions        SupportSession[]
   saasInvoices           SaasInvoice[]
+  aiConversations        AiConversation[]
+  aiMessages             AiMessage[]
+  aiActionDrafts         AiActionDraft[]
+  aiAnomalyAlerts        AiAnomalyAlert[]
+  aiBriefs               AiBrief[]
+  aiUsageLogs            AiUsageLog[]
+  aiTenantBudget         AiTenantBudget?
 
   @@map("tenants")
 }
@@ -184,7 +193,11 @@ model Branch {
   timesheets       Timesheet[]
   payrollRuns      PayrollRun[]
   salaryAdvances   SalaryAdvance[]
-  kpiTargets       KpiTarget[]
+  kpiTargets         KpiTarget[]
+  aiConversations    AiConversation[]
+  aiActionDrafts     AiActionDraft[]
+  aiAnomalyAlerts    AiAnomalyAlert[]
+  aiBriefs           AiBrief[]
 
   @@unique([tenantId, code])
   @@index([tenantId])
@@ -221,6 +234,9 @@ model Employee {
   timesheetLines   TimesheetLine[]
   payrollLines     PayrollLine[]
   salaryAdvances   SalaryAdvance[]
+  aiConversations  AiConversation[]
+  aiDraftsReviewed AiActionDraft[]  @relation("AiDraftReviewer")
+  aiAnomalyAlerts  AiAnomalyAlert[] @relation("AiAnomalyEmployee")
 
   @@unique([tenantId, email])
   @@index([tenantId])
@@ -2177,4 +2193,220 @@ model SaasInvoice {
   @@index([tenantId])
   @@index([tenantId, status])
   @@map("saas_invoices")
+}
+
+enum AiConversationChannel {
+  WEB
+  MOBILE
+}
+
+enum AiMessageRole {
+  USER
+  ASSISTANT
+  TOOL
+  SYSTEM
+}
+
+enum AiDraftType {
+  PO
+  PRICE
+  BOM
+  COMBO
+  ROSTER
+  MESSAGE
+}
+
+enum AiDraftStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  EXPIRED
+}
+
+enum AiAnomalyType {
+  REFUND_SPIKE
+  MANUAL_DISCOUNT_SPIKE
+  BOM_WASTE
+  CASH_VARIANCE
+  FOOD_COST_HIGH
+  LABOR_COST_HIGH
+}
+
+enum AiAnomalySeverity {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+enum AiAnomalyStatus {
+  OPEN
+  ACKNOWLEDGED
+  RESOLVED
+  DISMISSED
+}
+
+enum AiBriefPeriodType {
+  DAILY
+  WEEKLY
+}
+
+enum AiUsageStatus {
+  OK
+  FALLBACK
+  BUDGET_EXCEEDED
+  ERROR
+  DISABLED
+  TIMEOUT
+}
+
+model AiConversation {
+  id            String                @id @default(uuid())
+  tenantId      String                @map("tenant_id")
+  branchId      String?               @map("branch_id")
+  userId        String                @map("user_id")
+  channel       AiConversationChannel @default(WEB)
+  title         String?
+  createdAt     DateTime              @default(now()) @map("created_at")
+  lastMessageAt DateTime              @default(now()) @map("last_message_at")
+
+  tenant   Tenant      @relation(fields: [tenantId], references: [id])
+  branch   Branch?     @relation(fields: [branchId], references: [id])
+  employee Employee    @relation(fields: [userId], references: [id])
+  messages AiMessage[]
+
+  @@index([tenantId])
+  @@index([tenantId, userId])
+  @@map("ai_conversations")
+}
+
+model AiMessage {
+  id             String        @id @default(uuid())
+  tenantId       String        @map("tenant_id")
+  conversationId String        @map("conversation_id")
+  role           AiMessageRole
+  content        String        @db.Text
+  toolCallsJson  Json?         @map("tool_calls_json")
+  sourcesJson    Json?         @map("sources_json")
+  groundedCheck  Boolean?      @map("grounded_check")
+  createdAt      DateTime      @default(now()) @map("created_at")
+
+  tenant       Tenant         @relation(fields: [tenantId], references: [id])
+  conversation AiConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId])
+  @@index([tenantId, conversationId])
+  @@map("ai_messages")
+}
+
+model AiActionDraft {
+  id              String        @id @default(uuid())
+  tenantId        String        @map("tenant_id")
+  branchId        String?       @map("branch_id")
+  draftType       AiDraftType   @map("draft_type")
+  payloadJson     Json          @map("payload_json")
+  reason          String
+  sourceRefsJson  Json?         @map("source_refs_json")
+  status          AiDraftStatus @default(PENDING)
+  expiresAt       DateTime      @map("expires_at")
+  createdByAiAt   DateTime      @default(now()) @map("created_by_ai_at")
+  reviewedById    String?       @map("reviewed_by")
+  reviewedAt      DateTime?     @map("reviewed_at")
+  reviewNote      String?       @map("review_note")
+  appliedEntityId String?       @map("applied_entity_id")
+  auditLogId      String?       @map("audit_log_id")
+
+  tenant     Tenant    @relation(fields: [tenantId], references: [id])
+  branch     Branch?   @relation(fields: [branchId], references: [id])
+  reviewedBy Employee? @relation("AiDraftReviewer", fields: [reviewedById], references: [id])
+
+  @@index([tenantId])
+  @@index([tenantId, status])
+  @@map("ai_action_drafts")
+}
+
+model AiAnomalyAlert {
+  id             String            @id @default(uuid())
+  tenantId       String            @map("tenant_id")
+  branchId       String?           @map("branch_id")
+  alertType      AiAnomalyType     @map("alert_type")
+  severity       AiAnomalySeverity
+  metricValue    Decimal           @map("metric_value") @db.Decimal(18, 4)
+  baselineValue  Decimal?          @map("baseline_value") @db.Decimal(18, 4)
+  threshold      Decimal?          @db.Decimal(18, 4)
+  employeeId     String?           @map("employee_id")
+  explanation    String            @db.Text
+  status         AiAnomalyStatus   @default(OPEN)
+  detectedAt     DateTime          @default(now()) @map("detected_at")
+  acknowledgedAt DateTime?         @map("acknowledged_at")
+  resolvedAt     DateTime?         @map("resolved_at")
+
+  tenant   Tenant    @relation(fields: [tenantId], references: [id])
+  branch   Branch?   @relation(fields: [branchId], references: [id])
+  employee Employee? @relation("AiAnomalyEmployee", fields: [employeeId], references: [id])
+
+  @@index([tenantId])
+  @@index([tenantId, status])
+  @@index([tenantId, branchId])
+  @@map("ai_anomaly_alerts")
+}
+
+model AiBrief {
+  id          String             @id @default(uuid())
+  tenantId    String             @map("tenant_id")
+  branchId    String?            @map("branch_id")
+  periodType  AiBriefPeriodType  @map("period_type")
+  periodStart DateTime           @map("period_start")
+  contentMd   String             @map("content_md") @db.Text
+  metricsJson Json               @map("metrics_json")
+  channels    Json?
+  sentAt      DateTime?          @map("sent_at")
+  createdAt   DateTime           @default(now()) @map("created_at")
+
+  tenant Tenant  @relation(fields: [tenantId], references: [id])
+  branch Branch? @relation(fields: [branchId], references: [id])
+
+  @@index([tenantId])
+  @@index([tenantId, periodType, periodStart])
+  @@map("ai_briefs")
+}
+
+model AiUsageLog {
+  id               String         @id @default(uuid())
+  tenantId         String         @map("tenant_id")
+  userId           String?        @map("user_id")
+  featureCode      String         @map("feature_code")
+  model            String?
+  promptTokens     Int            @default(0) @map("prompt_tokens")
+  completionTokens Int            @default(0) @map("completion_tokens")
+  costUsd          Decimal        @default(0) @map("cost_usd") @db.Decimal(12, 6)
+  latencyMs        Int?           @map("latency_ms")
+  status           AiUsageStatus  @default(OK)
+  maskedPrompt     String?        @map("masked_prompt") @db.Text
+  toolsCalledJson  Json?          @map("tools_called_json")
+  createdAt        DateTime       @default(now()) @map("created_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+
+  @@index([tenantId])
+  @@index([tenantId, createdAt])
+  @@map("ai_usage_logs")
+}
+
+model AiTenantBudget {
+  tenantId       String   @id @map("tenant_id")
+  dailyCapUsd    Decimal  @map("daily_cap_usd") @db.Decimal(12, 4)
+  monthlyCapUsd  Decimal  @map("monthly_cap_usd") @db.Decimal(12, 4)
+  usedTodayUsd   Decimal  @default(0) @map("used_today_usd") @db.Decimal(12, 6)
+  usedMonthUsd   Decimal  @default(0) @map("used_month_usd") @db.Decimal(12, 6)
+  alert50Sent    Boolean  @default(false) @map("alert_50_sent")
+  alert80Sent    Boolean  @default(false) @map("alert_80_sent")
+  alert100Sent   Boolean  @default(false) @map("alert_100_sent")
+  aiEnabled      Boolean  @default(true) @map("ai_enabled")
+  killSwitchById String?  @map("kill_switch_by")
+  updatedAt      DateTime @updatedAt @map("updated_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+
+  @@map("ai_tenant_budgets")
 }

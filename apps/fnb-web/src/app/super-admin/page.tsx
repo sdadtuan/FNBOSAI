@@ -32,7 +32,12 @@ type TenantRow = {
 };
 type Invoice = { id: string; invoiceNo: string; amount: string; status: string; issuedAt: string; dueAt: string; tenant?: { code: string; name: string } };
 type Session = { id: string; status: string; reason: string; requestedByEmail: string; expiresAt: string | null; createdAt: string; tenant: { code: string; name: string } };
-type Tab = 'overview' | 'tenants' | 'plans' | 'invoices' | 'support';
+type Tab = 'overview' | 'tenants' | 'plans' | 'invoices' | 'support' | 'ai';
+type AiUsageRow = {
+  tenantId: string;
+  _sum: { costUsd: number | null; promptTokens: number | null; completionTokens: number | null };
+  _count: { _all: number };
+};
 
 const FEATURES = Object.keys(FEATURE_LABELS) as FeatureCode[];
 const STATE_BADGE: Record<string, string> = { ACTIVE: 'b-ok', TRIAL: 'b-neutral', GRACE: 'b-warn', READ_ONLY: 'b-danger', UNMANAGED: 'b-neutral' };
@@ -65,6 +70,7 @@ export default function SuperAdminPage() {
   const [onboardResult, setOnboardResult] = useState('');
   const [q, setQ] = useState('');
   const [error, setError] = useState('');
+  const [aiUsage, setAiUsage] = useState<AiUsageRow[]>([]);
 
   useEffect(() => {
     const u = getUser();
@@ -102,6 +108,13 @@ export default function SuperAdminPage() {
   useEffect(() => {
     if (user) void load();
   }, [user, load]);
+
+  useEffect(() => {
+    if (!user || tab !== 'ai') return;
+    api<AiUsageRow[]>('/super-admin/ai/usage')
+      .then(setAiUsage)
+      .catch((err) => setError(err instanceof Error ? err.message : 'Không tải AI usage'));
+  }, [user, tab]);
 
   async function submitOnboard(e: FormEvent) {
     e.preventDefault();
@@ -156,6 +169,7 @@ export default function SuperAdminPage() {
             ['plans', 'Gói dịch vụ'],
             ['invoices', 'Hoá đơn'],
             ['support', 'Phiên hỗ trợ'],
+            ['ai', 'Quản trị AI'],
           ] as [Tab, string][]).map(([key, label]) => (
             <button key={key} className={`btn ${tab === key ? 'btn-primary' : ''}`} onClick={() => setTab(key)}>{label}</button>
           ))}
@@ -332,6 +346,65 @@ export default function SuperAdminPage() {
                 ))}
               </tbody>
             </table>
+          </section>
+        )}
+
+        {tab === 'ai' && (
+          <section className="card p-6 space-y-5">
+            <h3 className="font-extrabold text-lg">Chi phí & token AI theo tenant</h3>
+            <table>
+              <thead>
+                <tr><th>Tenant ID</th><th>Lượt gọi</th><th>Token vào</th><th>Token ra</th><th>Chi phí USD</th><th></th></tr>
+              </thead>
+              <tbody>
+                {aiUsage.map((row) => (
+                  <tr key={row.tenantId}>
+                    <td className="font-mono text-xs">{row.tenantId}</td>
+                    <td>{row._count._all}</td>
+                    <td>{row._sum.promptTokens ?? 0}</td>
+                    <td>{row._sum.completionTokens ?? 0}</td>
+                    <td className="font-bold">{(row._sum.costUsd ?? 0).toFixed(4)}</td>
+                    <td className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        onClick={() =>
+                          api(`/super-admin/ai/kill-tenant/${row.tenantId}`, { method: 'POST' })
+                            .then(() => setError('Đã tắt AI cho tenant (kill switch).'))
+                            .catch((e) => setError(e.message))
+                        }
+                      >
+                        Tắt AI tenant
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => {
+                          const daily = prompt('Hạn mức ngày USD?', '2');
+                          const monthly = prompt('Hạn mức tháng USD?', '30');
+                          if (daily == null) return;
+                          return api(`/super-admin/ai/budgets/${row.tenantId}`, {
+                            method: 'PATCH',
+                            body: JSON.stringify({ dailyCapUsd: Number(daily), monthlyCapUsd: Number(monthly ?? 30) }),
+                          }).catch((e) => setError(e.message));
+                        }}
+                      >
+                        Sửa hạn mức
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+                {!aiUsage.length && <tr><td colSpan={6} className="muted">Chưa có nhật ký AI.</td></tr>}
+              </tbody>
+            </table>
+            <div className="flex gap-2">
+              <button type="button" className="btn btn-danger" onClick={() => api('/super-admin/ai/kill-platform', { method: 'POST' }).then(() => setError('Đã bật kill switch toàn nền tảng.')).catch((e) => setError(e.message))}>
+                Tắt AI toàn nền tảng
+              </button>
+              <button type="button" className="btn btn-primary" onClick={() => api('/super-admin/ai/resume-platform', { method: 'POST' }).then(() => setError('Đã mở lại AI nền tảng.')).catch((e) => setError(e.message))}>
+                Mở lại AI nền tảng
+              </button>
+            </div>
           </section>
         )}
 

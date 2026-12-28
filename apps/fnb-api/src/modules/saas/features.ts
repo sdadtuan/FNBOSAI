@@ -33,12 +33,12 @@ const ROUTE_FEATURES: Array<[RegExp, FeatureCode]> = [
   [/^\/api\/pos\/orders\/[^/]+\/(voucher|combos)(\/|$)/, 'PROMOTIONS'],
   [/^\/api\/pos\/branches\/[^/]+\/stock-warnings(\/|$)/, 'INVENTORY'],
   [/^\/api\/reports\/inventory(\/|$)/, 'INVENTORY'],
-  [/^\/api\/reports\/cash(\/|$)/, 'FINANCE'],
+  // Shift cash reconciliation is POS core; P&L and /finance/* stay behind FINANCE.
   [/^\/api\/ai-agent(\/|$)/, 'AI_AGENT'],
 ];
 
-/** `/reports/export` serves several modules; the module follows its `type` query. */
-const EXPORT_TYPE_FEATURES: Record<string, FeatureCode> = { inventory: 'INVENTORY', cash: 'FINANCE' };
+/** `/reports/export`: inventory needs INVENTORY; cash export is POS core (no feature gate). */
+const EXPORT_TYPE_FEATURES: Record<string, FeatureCode> = { inventory: 'INVENTORY' };
 
 export function featureForPath(path: string, query?: Record<string, unknown>): FeatureCode | null {
   if (/^\/api\/reports\/export\/?$/.test(path)) {

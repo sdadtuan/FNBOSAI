@@ -34,6 +34,7 @@ const NAV = [
   { href: '/admin/kpi', label: 'KPI', c1: '#FF3D7F', c2: '#FF6B4A' },
   { href: '/admin/menu-engineering', label: 'Menu Eng.', c1: '#FFB800', c2: '#FF7A00' },
   { href: '/admin/analytics', label: 'Phân tích', c1: '#0EA5E9', c2: '#7C3AED' },
+  { href: '/admin/ai', label: 'Trợ lý AI', c1: '#7C3AED', c2: '#00C896' },
   { href: '/admin/promotions', label: 'Khuyến mãi', c1: '#E11D48', c2: '#FFB800' },
   { href: '/admin/branches', label: 'Chi nhánh', c1: '#00C896', c2: '#0EA5E9' },
   { href: '/admin/employees', label: 'Nhân viên', c1: '#7C3AED', c2: '#C026D3' },
@@ -66,6 +67,8 @@ const NAV = [
 ];
 
 const BUSINESS_HREFS = new Set(['/admin/dashboard', '/admin/kpi', '/admin/menu-engineering', '/admin/analytics']);
+const AI_HREFS = new Set(['/admin/ai']);
+const COPILOT_ROLES = ['OWNER', 'CHAIN_MANAGER', 'BRANCH_MANAGER', 'ACCOUNTANT_HR', 'WAREHOUSE'];
 const OWNER_ONLY_HREFS = new Set(['/admin/support']);
 const MENU_WRITE_HREFS = new Set(['/admin/promotions', '/admin/menu-io']);
 
@@ -142,6 +145,7 @@ export function AdminShell({ children, title }: { children: React.ReactNode; tit
           {NAV.filter((item) => {
             if (!isHrefEnabled(item.href, saas?.features)) return false;
             if (BUSINESS_HREFS.has(item.href) && !['OWNER', 'CHAIN_MANAGER', 'BRANCH_MANAGER', 'ACCOUNTANT_HR'].includes(user.roleCode)) return false;
+            if (AI_HREFS.has(item.href) && !COPILOT_ROLES.includes(user.roleCode)) return false;
             if (OWNER_ONLY_HREFS.has(item.href) && user.roleCode !== 'OWNER') return false;
             if (MENU_WRITE_HREFS.has(item.href) && !['OWNER', 'CHAIN_MANAGER', 'BRANCH_MANAGER'].includes(user.roleCode)) return false;
             if (user.roleCode === 'CASHIER' && (item.href === '/admin/audit' || item.href === '/admin/reports' || item.href === '/admin/devices' || FINANCE_HREFS.has(item.href) || item.href === '/admin/finance/purchase-orders' || item.href === '/admin/finance/transfers')) return false;

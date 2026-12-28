@@ -19,6 +19,8 @@ import { SupportSessionsService } from '../saas/support-sessions.service';
 import { BusinessService } from '../business/business.service';
 import { PlatformAdminGuard } from './platform-admin.guard';
 import { SuperAdminService } from './super-admin.service';
+import { AiBudgetService } from '../ai-agent/ai-budget.service';
+import { AuditService } from '../core/audit/audit.service';
 import {
   AdjustSubscriptionDto,
   ChangeSubscriptionDto,
@@ -38,6 +40,8 @@ import {
 @UseGuards(JwtAuthGuard, PlatformAdminGuard)
 export class SuperAdminController {
   constructor(
+    private readonly aiBudget: AiBudgetService,
+    private readonly audit: AuditService,
     private readonly service: SuperAdminService,
     private readonly sessions: SupportSessionsService,
     private readonly business: BusinessService,
@@ -182,6 +186,89 @@ export class SuperAdminController {
       orderBy: { createdAt: 'desc' },
       take: 50,
     });
+  }
+
+  @Get('ai/usage')
+  aiUsage() {
+    return this.prisma.aiUsageLog.groupBy({
+      by: ['tenantId'],
+      _sum: { costUsd: true, promptTokens: true, completionTokens: true },
+      _count: { _all: true },
+    });
+  }
+
+  @Patch('ai/budgets/:tenantId')
+  async patchAiBudget(
+    @CurrentUser() admin: AuthUser,
+    @Param('tenantId', ParseUUIDPipe) tenantId: string,
+    @Body() body: { dailyCapUsd?: number; monthlyCapUsd?: number; aiEnabled?: boolean },
+  ) {
+    await this.aiBudget.ensureBudget(tenantId);
+    const row = await this.prisma.aiTenantBudget.update({
+      where: { tenantId },
+      data: {
+        ...(body.dailyCapUsd != null ? { dailyCapUsd: body.dailyCapUsd } : {}),
+        ...(body.monthlyCapUsd != null ? { monthlyCapUsd: body.monthlyCapUsd } : {}),
+        ...(body.aiEnabled != null ? { aiEnabled: body.aiEnabled } : {}),
+      },
+    });
+    await this.audit.append({
+      tenantId,
+      actorId: admin.sub,
+      action: 'AI_BUDGET_UPDATE',
+      entityType: 'AiTenantBudget',
+      entityId: tenantId,
+      afterJson: body,
+    });
+    return row;
+  }
+
+  @Post('ai/kill-tenant/:tenantId')
+  async killTenantAi(@CurrentUser() admin: AuthUser, @Param('tenantId', ParseUUIDPipe) tenantId: string) {
+    await this.aiBudget.ensureBudget(tenantId);
+    const row = await this.prisma.aiTenantBudget.update({
+      where: { tenantId },
+      data: { aiEnabled: false, killSwitchById: admin.sub },
+    });
+    await this.audit.append({
+      tenantId,
+      actorId: admin.sub,
+      action: 'AI_KILL_SWITCH_TENANT',
+      entityType: 'AiTenantBudget',
+      entityId: tenantId,
+    });
+    return row;
+  }
+
+  @Post('ai/kill-platform')
+  async killPlatformAi(@CurrentUser() admin: AuthUser) {
+    const platform = await this.prisma.tenant.findFirstOrThrow({ where: { isPlatform: true } });
+    await this.prisma.tenant.update({
+      where: { id: platform.id },
+      data: { aiGlobalKillSwitch: true },
+    });
+    await this.audit.append({
+      tenantId: platform.id,
+      actorId: admin.sub,
+      action: 'AI_KILL_SWITCH_PLATFORM',
+      entityType: 'Tenant',
+      entityId: platform.id,
+    });
+    return { ok: true };
+  }
+
+  @Post('ai/resume-platform')
+  async resumePlatformAi(@CurrentUser() admin: AuthUser) {
+    const platform = await this.prisma.tenant.findFirstOrThrow({ where: { isPlatform: true } });
+    await this.prisma.tenant.update({ where: { id: platform.id }, data: { aiGlobalKillSwitch: false } });
+    await this.audit.append({
+      tenantId: platform.id,
+      actorId: admin.sub,
+      action: 'AI_RESUME_PLATFORM',
+      entityType: 'Tenant',
+      entityId: platform.id,
+    });
+    return { ok: true };
   }
 
   /** Read-only, chain-wide view used only inside an approved support session. */

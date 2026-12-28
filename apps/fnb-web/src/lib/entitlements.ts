@@ -30,6 +30,7 @@ const HREF_FEATURES: Array<[string, FeatureCode]> = [
   ['/admin/menu-engineering', 'BUSINESS'],
   ['/admin/analytics', 'BUSINESS'],
   ['/admin/promotions', 'PROMOTIONS'],
+  ['/admin/ai', 'AI_AGENT'],
 ];
 
 export function featureForHref(href: string): FeatureCode | null {

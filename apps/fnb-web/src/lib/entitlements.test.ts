@@ -9,7 +9,7 @@ const base: SaasMe = {
   readOnly: false,
   plan: { code: 'PRO', name: 'Pro' },
   subscription: { endAt: '2027-01-01T00:00:00.000Z', graceEndsAt: '2027-01-08T00:00:00.000Z' },
-  features: { POS: true, HRM: true, FINANCE: true, BUSINESS: true, PROMOTIONS: true, INVENTORY: true },
+  features: { POS: true, HRM: true, FINANCE: true, BUSINESS: true, PROMOTIONS: true, INVENTORY: true, AI_AGENT: true },
 };
 
 test('menus of a disabled module are hidden, others stay visible', () => {
@@ -21,6 +21,8 @@ test('menus of a disabled module are hidden, others stay visible', () => {
   assert.equal(isHrefEnabled('/admin/dashboard', features), true);
   assert.equal(isHrefEnabled('/admin/hrmx', features), true);
   assert.equal(isHrefEnabled('/admin/hrm/payroll', null), true);
+  assert.equal(featureForHref('/admin/ai'), 'AI_AGENT');
+  assert.equal(isHrefEnabled('/admin/ai', { ...base.features, AI_AGENT: false }), false);
 });
 
 test('home path routes platform admins to /super-admin and cashiers to POS', () => {

@@ -351,7 +351,7 @@ export class ReportsService {
       this.revenue(user, { ...query, groupBy: 'day' }),
       this.items(user, query),
       features.INVENTORY ? this.inventory(user, query) : null,
-      features.FINANCE ? this.cash(user, query) : null,
+      this.cash(user, query),
     ]);
     const topItems = (items as { items: { itemName: string; qty: number; revenue: number; foodCostPct: number | null }[] }).items.slice(0, 5);
     const foodRows = (items as { items: { foodCostPct: number | null; missingCost: boolean }[] }).items.filter(
@@ -366,7 +366,7 @@ export class ReportsService {
       foodCostPct,
       inventory,
       cash,
-      modules: { inventory: features.INVENTORY, cash: features.FINANCE },
+      modules: { inventory: features.INVENTORY, cash: true },
     });
   }
 

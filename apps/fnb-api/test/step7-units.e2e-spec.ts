@@ -136,10 +136,10 @@ describe('Step 7 pure logic', () => {
     expect(featureForPath('/api/business/kpi')).toBe('BUSINESS');
     expect(featureForPath('/api/business/dashboard')).toBeNull();
     expect(featureForPath('/api/reports/inventory')).toBe('INVENTORY');
-    expect(featureForPath('/api/reports/cash')).toBe('FINANCE');
+    expect(featureForPath('/api/reports/cash')).toBeNull();
     expect(featureForPath('/api/reports/revenue')).toBeNull();
     expect(featureForPath('/api/reports/export', { type: 'inventory' })).toBe('INVENTORY');
-    expect(featureForPath('/api/reports/export', { type: 'cash' })).toBe('FINANCE');
+    expect(featureForPath('/api/reports/export', { type: 'cash' })).toBeNull();
     expect(featureForPath('/api/reports/export', { type: 'revenue' })).toBeNull();
     expect(featureForPath('/api/pos/branches/b1/stock-warnings')).toBe('INVENTORY');
   });

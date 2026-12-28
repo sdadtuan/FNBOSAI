@@ -184,20 +184,20 @@ describe('Step 7 review fixes — payment race, plan limits, module flags, vouch
     await setFlag('FINANCE', false);
     const blocked = [
       `/api/reports/inventory?${range}`,
-      `/api/reports/cash?${range}`,
       `/api/reports/export?type=inventory&format=csv&${range}`,
-      `/api/reports/export?type=cash&format=csv&${range}`,
       `/api/pos/branches/${t.branchId}/stock-warnings`,
     ];
     for (const path of blocked) {
       const res = await http().get(path).set(auth(t.token));
       expect({ path, status: res.status, code: res.body.code }).toEqual({ path, status: 403, code: 'FEATURE_DISABLED' });
     }
+    await http().get(`/api/reports/cash?${range}`).set(auth(t.token)).expect(200);
+    await http().get(`/api/reports/export?type=cash&format=csv&${range}`).set(auth(t.token)).expect(200);
     await http().get(`/api/reports/export?type=revenue&format=csv&${range}`).set(auth(t.token)).expect(200);
     const dash = await http().get(`/api/reports/dashboard?${range}`).set(auth(t.token)).expect(200);
     expect(dash.body.inventory).toBeNull();
-    expect(dash.body.cash).toBeNull();
-    expect(dash.body.modules).toEqual({ inventory: false, cash: false });
+    expect(dash.body.cash).not.toBeNull();
+    expect(dash.body.modules).toEqual({ inventory: false, cash: true });
     expect(dash.body.revenueDay).toBeDefined();
 
     await setFlag('INVENTORY', null);
