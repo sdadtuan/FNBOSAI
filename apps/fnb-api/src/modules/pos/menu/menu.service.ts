@@ -651,6 +651,7 @@ export class MenuService {
     });
     return {
       branch: { id: branch.id, code: branch.code, name: branch.name },
+      posServiceMode: setting?.posServiceMode ?? 'PREPAID',
       pricing: {
         vatPercent: setting?.vatPercent ?? 8,
         roundingUnit: setting?.roundingUnit ?? 1000,

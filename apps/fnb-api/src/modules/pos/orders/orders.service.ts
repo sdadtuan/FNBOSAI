@@ -643,16 +643,23 @@ export class OrdersService {
       if (current.status !== 'OPEN') {
         throw new BadRequestException('Chỉ thanh toán đơn đang mở');
       }
+      if (current.isSplitHost) {
+        throw new BadRequestException('Bill chia: thanh toán từng phần con, không thanh toán bill gốc');
+      }
+
+      const isSplitChild = Boolean(current.parentOrderId && current.splitShareAmount != null);
 
       // Totals, the payment check and voucher usage are all decided under the order row lock,
       // so a concurrent line edit either lands before (and changes grandTotal) or waits and sees PAID.
-      await this.recalcLocked(tx, user.tenantId, id);
+      if (!isSplitChild) {
+        await this.recalcLocked(tx, user.tenantId, id);
+      }
       const locked = await tx.order.findFirstOrThrow({
         where: { id, tenantId: user.tenantId },
         include: { lines: { select: { id: true } } },
       });
-      if (!locked.lines.length) throw new BadRequestException('Đơn chưa có món');
-      if (locked.tableId) {
+      if (!isSplitChild && !locked.lines.length) throw new BadRequestException('Đơn chưa có món');
+      if (!isSplitChild && locked.tableId) {
         const unsent = await tx.orderLine.count({
           where: {
             tenantId: user.tenantId,
@@ -668,7 +675,9 @@ export class OrdersService {
         throw new BadRequestException('Đơn đồng bộ chưa có tổng tiền hợp lệ');
       }
       this.assertDiscountAtPay(user, locked);
-      const grandTotal = toNumber(locked.grandTotal);
+      const grandTotal = isSplitChild
+        ? toNumber(locked.splitShareAmount!)
+        : toNumber(locked.grandTotal);
       const mismatch = dto.clientGrandTotal != null && Math.round(dto.clientGrandTotal) !== grandTotal;
       if (offline && mismatch) {
         this.assertPayments(dto.payments, collected, true);

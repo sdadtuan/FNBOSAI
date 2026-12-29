@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, clearSession, getToken, getUser, SessionUser, vnd } from '@/lib/api';
+import { DineInPos } from '@/components/DineInPos';
 import {
   cacheMenu,
   enqueueBill,
@@ -35,6 +36,7 @@ type Item = {
 };
 type Menu = {
   branch: { id: string; name: string };
+  posServiceMode?: 'PREPAID' | 'POSTPAID';
   pricing?: { vatPercent: number; roundingUnit: number };
   categories: { id: string; name: string; items: Item[] }[];
 };
@@ -102,7 +104,7 @@ export default function PosPage() {
   const [held, setHeld] = useState<Order[]>([]);
   const [bills, setBills] = useState<Order[]>([]);
   const [q, setQ] = useState('');
-  const [tab, setTab] = useState<'sell' | 'shift' | 'bills'>('sell');
+  const [tab, setTab] = useState<'sell' | 'dine' | 'shift' | 'bills'>('sell');
   const [counts, setCounts] = useState<Record<number, number>>({});
   const [managerPin, setManagerPin] = useState('');
   const [voidReason, setVoidReason] = useState('');
@@ -574,6 +576,9 @@ export default function PosPage() {
         </div>
         <div className="flex gap-2">
           <button className="btn" onClick={() => setTab('sell')}>Bán hàng</button>
+          {menu?.posServiceMode === 'POSTPAID' && (
+            <button className="btn" onClick={() => setTab('dine')}>Nhà hàng</button>
+          )}
           <button className="btn" onClick={() => { setTab('shift'); }}>Ca/Quỹ</button>
           <button className="btn" onClick={() => { setTab('bills'); void searchBills(); }}>Bill</button>
           <button className="btn btn-ghost" onClick={() => { clearSession(); window.location.href = '/pos/pin'; }}>Khoá</button>
@@ -585,6 +590,8 @@ export default function PosPage() {
           Tồn thấp: {stockWarn.map((w) => `${w.name} (${w.qtyBase}/${w.minQty})`).join(', ')}
         </div>
       )}
+
+      {tab === 'dine' && menu?.posServiceMode === 'POSTPAID' && branchId && <DineInPos branchId={branchId} />}
 
       {tab === 'sell' && (
         <div className="grid gap-4" style={{ gridTemplateColumns: '1.4fr 0.8fr' }}>

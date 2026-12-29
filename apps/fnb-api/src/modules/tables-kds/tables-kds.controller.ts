@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Patch, Post, Query, Sse, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Param, Patch, Post, Query, UseGuards } from '@nestjs/common';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { TenantGuard } from '../../common/guards/tenant.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
@@ -6,15 +6,10 @@ import { Roles } from '../../common/decorators/roles.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { AuthUser, POS_SELL_ROLES } from '../../common/types';
 import { TablesKdsService } from './tables-kds.service';
-import { KdsEventsService } from './kds-events.service';
-
 @Controller('tables-kds')
 @UseGuards(JwtAuthGuard, TenantGuard, RolesGuard)
 export class TablesKdsController {
-  constructor(
-    private readonly tables: TablesKdsService,
-    private readonly kdsEvents: KdsEventsService,
-  ) {}
+  constructor(private readonly tables: TablesKdsService) {}
 
   @Get('branches/:branchId/floor')
   @Roles(...POS_SELL_ROLES, 'BARISTA')
@@ -208,13 +203,41 @@ export class TablesKdsController {
     return this.tables.kdsServeLine(user, ticketLineId);
   }
 
-  @Sse('kds/stream')
-  @Roles(...POS_SELL_ROLES, 'BARISTA')
-  kdsStream(
+  @Post('kds/menu-items/:menuItemId/sold-out')
+  @Roles('BARISTA', ...POS_SELL_ROLES)
+  soldOut(
     @CurrentUser() user: AuthUser,
-    @Query('branchId') branchId: string,
-    @Query('stationId') stationId: string,
+    @Param('menuItemId') menuItemId: string,
+    @Body() body: { branchId: string; reason?: string },
   ) {
-    return this.kdsEvents.stream(user.tenantId, branchId, stationId);
+    return this.tables.markSoldOut(user, menuItemId, body.branchId, body.reason);
+  }
+
+  @Post('kds/menu-items/:menuItemId/sold-out/clear')
+  @Roles('BARISTA', ...POS_SELL_ROLES)
+  clearSoldOut(
+    @CurrentUser() user: AuthUser,
+    @Param('menuItemId') menuItemId: string,
+    @Body() body: { branchId: string },
+  ) {
+    return this.tables.clearSoldOut(user, menuItemId, body.branchId);
+  }
+
+  @Patch('tables/:tableId')
+  @Roles('OWNER', 'CHAIN_MANAGER', 'BRANCH_MANAGER')
+  updateTable(
+    @CurrentUser() user: AuthUser,
+    @Param('tableId') tableId: string,
+    @Body()
+    body: {
+      areaId?: string | null;
+      name?: string;
+      seats?: number;
+      shape?: string;
+      posX?: number;
+      posY?: number;
+    },
+  ) {
+    return this.tables.updateTable(user, tableId, body);
   }
 }

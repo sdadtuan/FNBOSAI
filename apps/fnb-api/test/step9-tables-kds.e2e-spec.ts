@@ -9,15 +9,30 @@ describe('Step 9 — Tables + KDS (DoD)', () => {
   const auth = (token: string) => ({ Authorization: `Bearer ${token}` });
 
   beforeAll(async () => {
+    process.env.KDS_HEARTBEAT_MS = '250';
     app = await createApp();
+    const prisma = prismaOf(app);
+    const tenant = await prisma.tenant.findUniqueOrThrow({ where: { code: 'CAFE_ALPHA' } });
+    const item = await prisma.menuItem.findFirstOrThrow({ where: { tenantId: tenant.id, sku: 'CF-DEN' } });
+    await prisma.branchItemPrice.updateMany({
+      where: { tenantId: tenant.id, menuItemId: item.id },
+      data: { isAvailable: true },
+    });
   }, 120_000);
 
   afterAll(async () => {
     const prisma = prismaOf(app);
     const tenant = await prisma.tenant.findUniqueOrThrow({ where: { code: 'CAFE_ALPHA' } });
+    const item = await prisma.menuItem.findFirst({ where: { tenantId: tenant.id, sku: 'CF-DEN' } });
+    if (item) {
+      await prisma.branchItemPrice.updateMany({
+        where: { tenantId: tenant.id, menuItemId: item.id },
+        data: { isAvailable: true },
+      });
+    }
     await purgeOrdersForTenant(prisma, tenant.id);
     await app.close();
-  });
+  }, 120_000);
 
   async function openShift(token: string, branchId: string) {
     const cur = await http().get(`/api/pos/shifts/current?branchId=${branchId}`).set(auth(token));
@@ -218,5 +233,193 @@ describe('Step 9 — Tables + KDS (DoD)', () => {
     expect(bomDocs).toBe(1);
     const tbl = await prisma.diningTable.findFirstOrThrow({ where: { id: table.id } });
     expect(tbl.status).toBe('CLEANING');
+  });
+
+  it('DoD 3 — SSE: Xong → sự kiện ≤ 2s, heartbeat, tenant cách ly', async () => {
+    const { KdsEventsService } = await import('../src/modules/tables-kds/kds-events.service');
+    const events = app.get(KdsEventsService);
+    const cashier = await login(app, 'thungan@cafe-alpha.local');
+    const beta = await login(app, 'owner@tea-beta.local');
+    const branchId = cashier.user.branchIds[0];
+    await openShift(cashier.accessToken, branchId);
+    const station = await prismaOf(app).kitchenStation.findFirstOrThrow({
+      where: { tenantId: cashier.user.tenantId, branchId, code: 'BAR' },
+    });
+    const ticketRes = await http()
+      .post('/api/tables-kds/kds/stream-ticket')
+      .set(auth(cashier.accessToken))
+      .send({ branchId, stationId: station.id })
+      .expect(201);
+    expect(ticketRes.body.ticket).toBeTruthy();
+    const { KdsStreamTicketService } = await import('../src/modules/tables-kds/kds-stream-ticket.service');
+    const ticketCtx = app.get(KdsStreamTicketService).verify(ticketRes.body.ticket as string);
+    expect(ticketCtx.kind).toBe('KDS');
+    expect(ticketCtx.stationId).toBe(station.id);
+
+    const table = await ensureTable(branchId, `SSE-${randomUUID().slice(0, 6)}`);
+    const opened = await http()
+      .post(`/api/tables-kds/tables/${table.id}/open`)
+      .set(auth(cashier.accessToken))
+      .send({ clientOrderId: randomUUID(), idempotencyKey: randomUUID() })
+      .expect(201);
+    const orderId = opened.body.id as string;
+    await addCoffeeLine(cashier.accessToken, orderId);
+    await http()
+      .post(`/api/tables-kds/orders/${orderId}/send-kitchen`)
+      .set(auth(cashier.accessToken))
+      .send({ idempotencyKey: randomUUID() })
+      .expect(201);
+    const tl = await prismaOf(app).kitchenTicketLine.findFirstOrThrow({
+      where: { tenantId: cashier.user.tenantId, orderLine: { orderId } },
+    });
+    await http().post(`/api/tables-kds/kds/lines/${tl.id}/accept`).set(auth(cashier.accessToken)).expect(201);
+
+    const { firstValueFrom } = await import('rxjs');
+    const { filter, timeout } = await import('rxjs/operators');
+    let sseMs = 0;
+    const got = firstValueFrom(
+      events.streamKds(cashier.user.tenantId, branchId, station.id).pipe(
+        filter((m) => {
+          const p = JSON.parse(m.data as string);
+          return p.type === 'LINE_UPDATED';
+        }),
+        timeout(2500),
+      ),
+    );
+    const t0 = Date.now();
+    await http().post(`/api/tables-kds/kds/lines/${tl.id}/done`).set(auth(cashier.accessToken)).expect(201);
+    const msg = await got;
+    sseMs = Date.now() - t0;
+    const parsed = JSON.parse(msg.data as string);
+    expect(parsed.type).toBe('LINE_UPDATED');
+    expect(sseMs).toBeLessThan(2000);
+
+    const heartbeatMsg = await firstValueFrom(
+      events.streamKds(cashier.user.tenantId, branchId, station.id).pipe(
+        filter((m) => JSON.parse(m.data as string).type === 'HEARTBEAT'),
+        timeout(Number(process.env.KDS_HEARTBEAT_MS ?? 17_000) + 500),
+      ),
+    );
+    expect(JSON.parse(heartbeatMsg.data as string).type).toBe('HEARTBEAT');
+
+    let betaHeard = false;
+    const sub = events.streamKds(beta.user.tenantId, branchId, station.id).subscribe((m) => {
+      const p = JSON.parse(m.data as string) as { tenantId?: string };
+      if (p.tenantId === cashier.user.tenantId) betaHeard = true;
+    });
+    events.emitKds(cashier.user.tenantId, branchId, { type: 'SNAPSHOT', stationId: station.id });
+    await new Promise((r) => setTimeout(r, 50));
+    sub.unsubscribe();
+    expect(betaHeard).toBe(false);
+  }, 30_000);
+
+  it('DoD 4 — pay() song song gửi bếp: không 40P01, tổng khớp', async () => {
+    const cashier = await login(app, 'thungan@cafe-alpha.local');
+    const branchId = cashier.user.branchIds[0];
+    await openShift(cashier.accessToken, branchId);
+    const table = await ensureTable(branchId, `CY-${randomUUID().slice(0, 6)}`);
+    const opened = await http()
+      .post(`/api/tables-kds/tables/${table.id}/open`)
+      .set(auth(cashier.accessToken))
+      .send({ clientOrderId: randomUUID(), idempotencyKey: randomUUID() })
+      .expect(201);
+    const orderId = opened.body.id as string;
+    await addCoffeeLine(cashier.accessToken, orderId);
+    await http()
+      .post(`/api/tables-kds/orders/${orderId}/send-kitchen`)
+      .set(auth(cashier.accessToken))
+      .send({ idempotencyKey: randomUUID() })
+      .expect(201);
+    const order = await http().get(`/api/pos/orders/${orderId}`).set(auth(cashier.accessToken)).expect(200);
+    const grand = Number(order.body.grandTotal);
+    const payKey = randomUUID();
+    const results = await Promise.allSettled([
+      http()
+        .post(`/api/pos/orders/${orderId}/pay`)
+        .set(auth(cashier.accessToken))
+        .send({
+          idempotencyKey: payKey,
+          payments: [{ method: 'CASH', amount: grand, tendered: grand }],
+        }),
+      http()
+        .post(`/api/tables-kds/orders/${orderId}/send-kitchen`)
+        .set(auth(cashier.accessToken))
+        .send({ idempotencyKey: randomUUID() }),
+      addCoffeeLine(cashier.accessToken, orderId),
+    ]);
+    const payOk = results.filter(
+      (r) =>
+        r.status === 'fulfilled' &&
+        r.value != null &&
+        typeof r.value === 'object' &&
+        'status' in r.value &&
+        (r.value as { status: number }).status === 201,
+    );
+    expect(payOk.length).toBeGreaterThanOrEqual(1);
+    expect(results.every((r) => r.status !== 'rejected' || !String(r.reason).includes('40P01'))).toBe(true);
+    const after = await http().get(`/api/pos/orders/${orderId}`).set(auth(cashier.accessToken)).expect(200);
+    expect(after.body.status).toBe('PAID');
+    expect(Number(after.body.grandTotal)).toBe(grand);
+  });
+
+  it('Chia bill BY_HEAD — tổng khớp, BOM một lần trên bill gốc', async () => {
+    const cashier = await login(app, 'thungan@cafe-alpha.local');
+    const branchId = cashier.user.branchIds[0];
+    await openShift(cashier.accessToken, branchId);
+    const table = await ensureTable(branchId, `SP-${randomUUID().slice(0, 6)}`);
+    const opened = await http()
+      .post(`/api/tables-kds/tables/${table.id}/open`)
+      .set(auth(cashier.accessToken))
+      .send({ clientOrderId: randomUUID(), idempotencyKey: randomUUID() })
+      .expect(201);
+    const orderId = opened.body.id as string;
+    await addCoffeeLine(cashier.accessToken, orderId);
+    await http()
+      .post(`/api/tables-kds/orders/${orderId}/send-kitchen`)
+      .set(auth(cashier.accessToken))
+      .send({ idempotencyKey: randomUUID() })
+      .expect(201);
+    const parent = await http().get(`/api/pos/orders/${orderId}`).set(auth(cashier.accessToken)).expect(200);
+    const total = Number(parent.body.grandTotal);
+    const split = await http()
+      .post(`/api/tables-kds/orders/${orderId}/split-bill`)
+      .set(auth(cashier.accessToken))
+      .send({ mode: 'BY_HEAD', parts: 3 })
+      .expect(201);
+    const partsSum = split.body.parts.reduce((s: number, p: { targetAmount: number }) => s + p.targetAmount, 0);
+    expect(partsSum).toBe(total);
+    for (const part of split.body.parts) {
+      const amt = Number(part.order.grandTotal);
+      await http()
+        .post(`/api/pos/orders/${part.order.id}/pay`)
+        .set(auth(cashier.accessToken))
+        .send({
+          idempotencyKey: randomUUID(),
+          payments: [{ method: 'CASH', amount: amt, tendered: amt }],
+        })
+        .expect(201);
+    }
+    const prisma = prismaOf(app);
+    const bom = await prisma.stockDoc.count({
+      where: { tenantId: cashier.user.tenantId, refOrderId: orderId, docType: 'SALE_BOM' },
+    });
+    expect(bom).toBe(1);
+    const host = await prisma.order.findFirstOrThrow({ where: { id: orderId } });
+    expect(host.status).toBe('PAID');
+  });
+
+  it('Báo hết món — khoá bán đúng chi nhánh', async () => {
+    const barista = await login(app, 'barista@cafe-alpha.local');
+    const branchId = barista.user.branchIds[0];
+    const tenant = await prismaOf(app).tenant.findUniqueOrThrow({ where: { code: 'CAFE_ALPHA' } });
+    const item = await prismaOf(app).menuItem.findFirstOrThrow({ where: { tenantId: tenant.id, sku: 'CF-DEN' } });
+    await http()
+      .post(`/api/tables-kds/kds/menu-items/${item.id}/sold-out`)
+      .set(auth(barista.accessToken))
+      .send({ branchId, reason: 'Hết liệu' })
+      .expect(201);
+    const menu = await http().get(`/api/pos/branches/${branchId}/menu`).set(auth(barista.accessToken)).expect(200);
+    const row = menu.body.categories.flatMap((c: { items: { id: string; isAvailable: boolean }[] }) => c.items).find((i: { id: string }) => i.id === item.id);
+    expect(row.isAvailable).toBe(false);
   });
 });

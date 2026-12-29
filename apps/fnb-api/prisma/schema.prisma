@@ -521,6 +521,7 @@ model BranchSetting {
   vatPercent    Int      @default(8) @map("vat_percent")
   serviceFeePct Int      @default(0) @map("service_fee_pct")
   roundingUnit  Int      @default(1000) @map("rounding_unit")
+  posServiceMode PosServiceMode @default(PREPAID) @map("pos_service_mode")
   createdAt     DateTime @default(now()) @map("created_at")
   updatedAt     DateTime @updatedAt @map("updated_at")
 
@@ -634,6 +635,11 @@ enum KitchenTicketStatus {
 enum TipPool {
   PERSONAL
   SHARED
+}
+
+enum PosServiceMode {
+  PREPAID
+  POSTPAID
 }
 
 enum StockDocType {
@@ -836,6 +842,9 @@ model Order {
   parentOrderId    String?     @map("parent_order_id")
   mergedIntoOrderId String?    @map("merged_into_order_id")
   awaitingPayment  Boolean     @default(false) @map("awaiting_payment")
+  splitGroupId     String?     @map("split_group_id")
+  splitShareAmount Decimal?    @map("split_share_amount") @db.Decimal(18, 0)
+  isSplitHost      Boolean     @default(false) @map("is_split_host")
   createdById      String      @map("created_by")
   createdAt        DateTime    @default(now()) @map("created_at")
   updatedAt        DateTime    @updatedAt @map("updated_at")
@@ -869,6 +878,7 @@ model Order {
   @@index([tenantId, status, paidAt])
   @@index([tenantId, shiftId, status])
   @@index([tenantId, tableId])
+  @@index([tenantId, splitGroupId])
   @@map("orders")
 }
 

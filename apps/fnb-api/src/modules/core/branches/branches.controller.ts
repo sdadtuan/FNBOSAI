@@ -29,6 +29,16 @@ export class BranchesController {
     return this.branches.create(user, dto);
   }
 
+  @Patch(':id/pos-settings')
+  @Roles(...BRANCH_WRITE_ROLES)
+  posSettings(
+    @CurrentUser() user: AuthUser,
+    @Param('id') id: string,
+    @Body() body: { posServiceMode: 'PREPAID' | 'POSTPAID' },
+  ) {
+    return this.branches.updatePosSettings(user, id, body.posServiceMode);
+  }
+
   @Patch(':id')
   @Roles(...BRANCH_WRITE_ROLES)
   update(

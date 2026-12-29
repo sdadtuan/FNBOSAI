@@ -11,6 +11,7 @@ type Branch = {
   address?: string;
   phone?: string;
   status: string;
+  posServiceMode?: 'PREPAID' | 'POSTPAID';
 };
 
 export default function BranchesPage() {
@@ -20,10 +21,25 @@ export default function BranchesPage() {
 
   async function load() {
     try {
-      setRows(await api<Branch[]>('/branches'));
+      const list = await api<Branch[]>('/branches');
+      const detailed = await Promise.all(
+        list.map(async (b) => {
+          const row = await api<Branch>(`/branches/${b.id}`);
+          return { ...b, posServiceMode: row.posServiceMode ?? 'PREPAID' };
+        }),
+      );
+      setRows(detailed);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Không tải được chi nhánh');
     }
+  }
+
+  async function setPosMode(id: string, posServiceMode: 'PREPAID' | 'POSTPAID') {
+    await api(`/branches/${id}/pos-settings`, {
+      method: 'PATCH',
+      body: JSON.stringify({ posServiceMode }),
+    });
+    await load();
   }
 
   useEffect(() => { load(); }, []);
@@ -50,13 +66,24 @@ export default function BranchesPage() {
       <div className="grid lg:grid-cols-[1.4fr_.8fr] gap-5">
         <section className="card p-6" style={{ background: 'var(--p-sky)', boxShadow: 'none' }}>
           <table>
-            <thead><tr><th>Mã</th><th>Tên</th><th>Địa chỉ</th><th>Trạng thái</th><th></th></tr></thead>
+            <thead><tr><th>Mã</th><th>Tên</th><th>Địa chỉ</th><th>POS</th><th>Trạng thái</th><th></th></tr></thead>
             <tbody>
               {rows.map((r) => (
                 <tr key={r.id}>
                   <td className="font-extrabold">{r.code}</td>
                   <td>{r.name}</td>
                   <td>{r.address}</td>
+                  <td>
+                    <select
+                      className="input"
+                      value={r.posServiceMode ?? 'PREPAID'}
+                      onChange={(e) => setPosMode(r.id, e.target.value as 'PREPAID' | 'POSTPAID')}
+                      disabled={r.status !== 'ACTIVE'}
+                    >
+                      <option value="PREPAID">Trả trước (cafe)</option>
+                      <option value="POSTPAID">Trả sau (nhà hàng)</option>
+                    </select>
+                  </td>
                   <td><span className={`badge ${r.status === 'ACTIVE' ? 'b-ok' : 'b-neutral'}`}>{r.status === 'ACTIVE' ? 'Hoạt động' : 'Ngừng'}</span></td>
                   <td>{r.status === 'ACTIVE' && <button className="btn btn-ghost" onClick={() => deactivate(r.id)}>Ngừng</button>}</td>
                 </tr>

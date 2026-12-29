@@ -28,13 +28,38 @@ export class BranchesService {
   async get(user: AuthUser, id: string) {
     const branch = await this.prisma.branch.findFirst({
       where: { id, tenantId: user.tenantId },
+      include: { settings: true },
     });
     if (!branch) throw new NotFoundException('Không tìm thấy chi nhánh');
     const ids = scopedBranchIds(user);
     if (ids && !ids.includes(branch.id)) {
       throw new NotFoundException('Không tìm thấy chi nhánh');
     }
-    return branch;
+    const setting = branch.settings[0];
+    return {
+      ...branch,
+      settings: undefined,
+      posServiceMode: setting?.posServiceMode ?? 'PREPAID',
+    };
+  }
+
+  async updatePosSettings(user: AuthUser, id: string, posServiceMode: 'PREPAID' | 'POSTPAID') {
+    const branch = await this.get(user, id);
+    const setting = await this.prisma.branchSetting.upsert({
+      where: { tenantId_branchId: { tenantId: user.tenantId, branchId: branch.id } },
+      update: { posServiceMode },
+      create: { tenantId: user.tenantId, branchId: branch.id, posServiceMode },
+    });
+    await this.audit.append({
+      tenantId: user.tenantId,
+      branchId: branch.id,
+      actorId: user.sub,
+      action: 'BRANCH_POS_MODE',
+      entityType: 'Branch',
+      entityId: branch.id,
+      afterJson: { posServiceMode },
+    });
+    return setting;
   }
 
   async create(user: AuthUser, dto: CreateBranchDto) {

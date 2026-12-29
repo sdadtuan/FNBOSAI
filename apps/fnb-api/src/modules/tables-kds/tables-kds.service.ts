@@ -344,7 +344,7 @@ export class TablesKdsService {
         })
       ).map((t) => t.stationId),
     )) {
-      this.kdsEvents.emit(user.tenantId, order.branchId, { type: 'SNAPSHOT', stationId });
+      this.kdsEvents.emitKds(user.tenantId, order.branchId, { type: 'SNAPSHOT', stationId });
     }
 
     try {
@@ -400,7 +400,7 @@ export class TablesKdsService {
       await this.inventory.kitchenWasteForOrderLine(user, order.branchId, line, wasteRatio, dto.reason);
     }
 
-    this.kdsEvents.emit(user.tenantId, order.branchId, {
+    this.kdsEvents.emitKds(user.tenantId, order.branchId, {
       type: 'LINE_UPDATED',
       stationId: line.stationId ?? '',
       lineId,
@@ -620,20 +620,30 @@ export class TablesKdsService {
     const sum = children.reduce((s, c) => s + c.amount, 0);
     if (sum !== total) throw new BadRequestException('Tổng các phần chia không khớp bill gốc');
 
+    const splitGroupId = randomUUID();
+    await this.prisma.order.update({
+      where: { id: orderId },
+      data: { isSplitHost: true, splitGroupId },
+    });
+    const host = { ...order, splitGroupId };
+
     const createdChildren = [];
+    let partNo = 1;
     for (const child of children) {
-      if (child.lineIds?.length) {
-        const { child: co } = await this.splitOrder(user, orderId, {
-          lineIds: child.lineIds,
-          clientOrderId: child.clientOrderId,
-          idempotencyKey: child.idempotencyKey,
-        });
-        createdChildren.push({ order: co, targetAmount: child.amount });
-      } else {
-        createdChildren.push({ order: fresh, targetAmount: child.amount, note: 'amount-only split marker' });
-      }
+      const co = await this.createSplitChildOrder(user, host, child.amount, partNo++);
+      createdChildren.push({
+        order: await this.orders.get(user, co.id),
+        targetAmount: child.amount,
+        lineIds: child.lineIds,
+      });
     }
-    return { parentOrderId: orderId, parts: createdChildren, grandTotal: total };
+    return {
+      parentOrderId: orderId,
+      splitGroupId,
+      parts: createdChildren,
+      grandTotal: total,
+      parent: await this.orders.get(user, orderId),
+    };
   }
 
   async recordTip(
@@ -675,7 +685,20 @@ export class TablesKdsService {
         status: { in: ['OPEN', 'IN_PROGRESS'] },
       },
       include: {
-        lines: { include: { orderLine: { select: { itemName: true, variantName: true, note: true, slaMinutes: true, kitchenSentAt: true } } } },
+        lines: {
+          include: {
+            orderLine: {
+              select: {
+                menuItemId: true,
+                itemName: true,
+                variantName: true,
+                note: true,
+                slaMinutes: true,
+                kitchenSentAt: true,
+              },
+            },
+          },
+        },
         order: { select: { orderNo: true, tableId: true } },
       },
       orderBy: { createdAt: 'asc' },
@@ -737,12 +760,160 @@ export class TablesKdsService {
         include: { ticket: true },
       });
     });
-    this.kdsEvents.emit(user.tenantId, tl.ticket.branchId, {
+    this.kdsEvents.emitKds(user.tenantId, tl.ticket.branchId, {
       type: 'LINE_UPDATED',
       stationId: tl.ticket.stationId,
       lineId: tl.orderLineId,
     });
+    if (to === 'DONE') {
+      const line = await this.prisma.orderLine.findFirst({
+        where: { id: tl.orderLineId },
+        include: { order: { select: { id: true, tableId: true } } },
+      });
+      if (line) {
+        this.kdsEvents.emitPos(user.tenantId, tl.ticket.branchId, {
+          type: 'LINE_READY',
+          orderId: line.order.id,
+          lineId: line.id,
+          itemName: line.itemName,
+          tableId: line.order.tableId,
+        });
+      }
+    }
     return updated;
+  }
+
+  async markSoldOut(user: AuthUser, menuItemId: string, branchId: string, reason?: string) {
+    assertBranchAccess(user, branchId);
+    if (!['BARISTA', 'OWNER', 'CHAIN_MANAGER', 'BRANCH_MANAGER', ...POS_SELL_ROLES].includes(user.roleCode)) {
+      throw new ForbiddenException('Không có quyền báo hết món');
+    }
+    const item = await this.prisma.menuItem.findFirst({
+      where: { id: menuItemId, tenantId: user.tenantId },
+      include: { variants: true },
+    });
+    if (!item) throw new NotFoundException('Không tìm thấy món');
+    for (const variant of item.variants) {
+      const existing = await this.prisma.branchItemPrice.findFirst({
+        where: { tenantId: user.tenantId, branchId, menuItemId: item.id, variantId: variant.id },
+      });
+      if (existing) {
+        await this.prisma.branchItemPrice.update({
+          where: { id: existing.id },
+          data: { isAvailable: false },
+        });
+      } else {
+        await this.prisma.branchItemPrice.create({
+          data: {
+            tenantId: user.tenantId,
+            branchId,
+            menuItemId: item.id,
+            variantId: variant.id,
+            price: variant.price,
+            isAvailable: false,
+          },
+        });
+      }
+    }
+    this.kdsEvents.emitPos(user.tenantId, branchId, {
+      type: 'ITEM_SOLD_OUT',
+      menuItemId: item.id,
+      itemName: item.name,
+      cleared: false,
+    });
+    await this.audit.append({
+      tenantId: user.tenantId,
+      branchId,
+      actorId: user.sub,
+      action: 'MENU_SOLD_OUT',
+      entityType: 'MenuItem',
+      entityId: menuItemId,
+      afterJson: { reason },
+    });
+    return { ok: true };
+  }
+
+  async clearSoldOut(user: AuthUser, menuItemId: string, branchId: string) {
+    assertBranchAccess(user, branchId);
+    const item = await this.prisma.menuItem.findFirst({
+      where: { id: menuItemId, tenantId: user.tenantId },
+    });
+    if (!item) throw new NotFoundException('Không tìm thấy món');
+    await this.prisma.branchItemPrice.updateMany({
+      where: { tenantId: user.tenantId, branchId, menuItemId },
+      data: { isAvailable: true },
+    });
+    this.kdsEvents.emitPos(user.tenantId, branchId, {
+      type: 'ITEM_SOLD_OUT',
+      menuItemId: item.id,
+      itemName: item.name,
+      cleared: true,
+    });
+    await this.audit.append({
+      tenantId: user.tenantId,
+      branchId,
+      actorId: user.sub,
+      action: 'MENU_SOLD_OUT_CLEAR',
+      entityType: 'MenuItem',
+      entityId: menuItemId,
+    });
+    return { ok: true };
+  }
+
+  async updateTable(
+    user: AuthUser,
+    tableId: string,
+    body: {
+      areaId?: string | null;
+      name?: string;
+      seats?: number;
+      shape?: string;
+      posX?: number;
+      posY?: number;
+    },
+  ) {
+    const table = await this.requireTable(user, tableId);
+    assertBranchAccess(user, table.branchId);
+    return this.prisma.diningTable.update({
+      where: { id: tableId },
+      data: {
+        areaId: body.areaId === undefined ? undefined : body.areaId,
+        name: body.name,
+        seats: body.seats,
+        shape: body.shape,
+        posX: body.posX,
+        posY: body.posY,
+      },
+    });
+  }
+
+  private async createSplitChildOrder(
+    user: AuthUser,
+    parent: { id: string; tenantId: string; branchId: string; shiftId: string; splitGroupId: string },
+    shareAmount: number,
+    partNo: number,
+  ) {
+    const branch = await this.prisma.branch.findFirstOrThrow({
+      where: { id: parent.branchId, tenantId: parent.tenantId },
+    });
+    const orderNo = `${branch.code}-SP${partNo}-${randomUUID().slice(0, 6)}`;
+    return this.prisma.order.create({
+      data: {
+        tenantId: parent.tenantId,
+        branchId: parent.branchId,
+        shiftId: parent.shiftId,
+        parentOrderId: parent.id,
+        splitGroupId: parent.splitGroupId,
+        splitShareAmount: toDecimal(shareAmount),
+        orderNo,
+        clientOrderId: randomUUID(),
+        idempotencyKey: randomUUID(),
+        orderType: 'DINE_IN',
+        subtotal: toDecimal(shareAmount),
+        grandTotal: toDecimal(shareAmount),
+        createdById: user.sub,
+      },
+    });
   }
 
   slaState(sentAt: Date | null, slaMinutes: number | null) {
