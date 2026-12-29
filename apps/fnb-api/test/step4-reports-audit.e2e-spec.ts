@@ -2,7 +2,7 @@ import { INestApplication } from '@nestjs/common';
 import { PrismaClient } from '@prisma/client';
 import { randomUUID } from 'crypto';
 import request from 'supertest';
-import { createApp, login, prismaOf } from './helpers';
+import { createApp, login, prismaOf, purgeOrdersForTenant } from './helpers';
 import { AuditService } from '../src/modules/core/audit/audit.service';
 import { businessDate } from '../src/common/business-day';
 
@@ -34,9 +34,7 @@ describe('Step 4 reports, audit, isolation, idempotent replay', () => {
     await prisma.offlinePriceMismatch.deleteMany({ where: { tenantId: tenant.id } });
     await prisma.orderVoidRefund.deleteMany({ where: { tenantId: tenant.id } });
     await prisma.payment.deleteMany({ where: { tenantId: tenant.id } });
-    await prisma.orderLineOption.deleteMany({ where: { tenantId: tenant.id } });
-    await prisma.orderLine.deleteMany({ where: { tenantId: tenant.id } });
-    await prisma.order.deleteMany({ where: { tenantId: tenant.id } });
+    await purgeOrdersForTenant(prisma, tenant.id);
     await prisma.cashCount.deleteMany({ where: { tenantId: tenant.id } });
     await prisma.cashMovement.deleteMany({ where: { tenantId: tenant.id } });
     await prisma.shiftAdjustment.deleteMany({ where: { tenantId: tenant.id } });
@@ -320,7 +318,10 @@ describe('Step 4 reports, audit, isolation, idempotent replay', () => {
       .expect(200);
     expect(csv.text.startsWith('\uFEFF')).toBe(true);
     expect(csv.text).toContain("'=HACK");
-    await prisma.orderLine.deleteMany({ where: { orderId: old.id } });
+    await prisma.kitchenTicketLine.deleteMany({
+      where: { tenantId: (await prisma.tenant.findUniqueOrThrow({ where: { code: 'CAFE_ALPHA' } })).id, orderLine: { orderId: old.id } },
+    });
+    await prisma.kitchenTicket.deleteMany({ where: { orderId: old.id } });
     await prisma.order.delete({ where: { id: old.id } });
   });
 

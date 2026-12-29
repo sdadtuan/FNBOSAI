@@ -1,0 +1,779 @@
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+import { KitchenLineStatus, Prisma } from '@prisma/client';
+import { randomBytes, randomUUID } from 'crypto';
+import { AuthUser, POS_SELL_ROLES } from '../../common/types';
+import { assertBranchAccess } from '../../common/branch-scope';
+import { PrismaService } from '../../prisma/prisma.service';
+import { AuditService } from '../core/audit/audit.service';
+import { AuthService } from '../core/auth/auth.service';
+import { InventoryService } from '../inventory/inventory.service';
+import { OrdersService } from '../pos/orders/orders.service';
+import { PricingService } from '../pos/pricing/pricing.service';
+import { ShiftsService } from '../pos/shifts/shifts.service';
+import { PrintService } from '../pos/print/print.service';
+import { KdsEventsService } from './kds-events.service';
+import { toDecimal, toNumber } from '../../common/money';
+
+const SENDABLE: KitchenLineStatus[] = ['NEW'];
+const VOID_WASTE: Record<KitchenLineStatus, number> = {
+  NEW: 0,
+  HELD: 0,
+  SENT: 0,
+  IN_PROGRESS: 0.5,
+  DONE: 1,
+  SERVED: 1,
+  VOIDED: 0,
+};
+
+@Injectable()
+export class TablesKdsService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly audit: AuditService,
+    private readonly auth: AuthService,
+    private readonly inventory: InventoryService,
+    private readonly orders: OrdersService,
+    private readonly pricing: PricingService,
+    private readonly shifts: ShiftsService,
+    private readonly print: PrintService,
+    private readonly kdsEvents: KdsEventsService,
+  ) {}
+
+  async listAreas(user: AuthUser, branchId: string) {
+    assertBranchAccess(user, branchId);
+    return this.prisma.area.findMany({
+      where: { tenantId: user.tenantId, branchId },
+      orderBy: { sortOrder: 'asc' },
+    });
+  }
+
+  async createArea(user: AuthUser, dto: { branchId: string; code: string; name: string }) {
+    assertBranchAccess(user, dto.branchId);
+    return this.prisma.area.create({
+      data: {
+        tenantId: user.tenantId,
+        branchId: dto.branchId,
+        code: dto.code,
+        name: dto.name,
+      },
+    });
+  }
+
+  async listStations(user: AuthUser, branchId: string) {
+    assertBranchAccess(user, branchId);
+    return this.prisma.kitchenStation.findMany({
+      where: { tenantId: user.tenantId, branchId },
+      orderBy: { sortOrder: 'asc' },
+    });
+  }
+
+  async floorPlan(user: AuthUser, branchId: string) {
+    assertBranchAccess(user, branchId);
+    const [areas, tables, stations] = await Promise.all([
+      this.listAreas(user, branchId),
+      this.prisma.diningTable.findMany({
+        where: { tenantId: user.tenantId, branchId, isActive: true },
+        orderBy: { code: 'asc' },
+      }),
+      this.listStations(user, branchId),
+    ]);
+    const openOrders = await this.prisma.order.findMany({
+      where: {
+        tenantId: user.tenantId,
+        branchId,
+        tableId: { not: null },
+        status: { in: ['OPEN', 'HELD'] },
+      },
+      select: {
+        id: true,
+        tableId: true,
+        grandTotal: true,
+        awaitingPayment: true,
+        createdAt: true,
+      },
+    });
+    const byTable = new Map(openOrders.map((o) => [o.tableId!, o]));
+    return {
+      areas,
+      stations,
+      tables: tables.map((t) => {
+        const bill = byTable.get(t.id);
+        return {
+          ...t,
+          openOrderId: bill?.id ?? null,
+          provisionalTotal: bill ? toNumber(bill.grandTotal) : null,
+          awaitingPayment: bill?.awaitingPayment ?? false,
+          seatedSince: bill?.createdAt ?? null,
+        };
+      }),
+    };
+  }
+
+  async createTable(
+    user: AuthUser,
+    dto: {
+      branchId: string;
+      areaId?: string;
+      code: string;
+      name: string;
+      seats?: number;
+      posX?: number;
+      posY?: number;
+    },
+  ) {
+    assertBranchAccess(user, dto.branchId);
+    return this.prisma.diningTable.create({
+      data: {
+        tenantId: user.tenantId,
+        branchId: dto.branchId,
+        areaId: dto.areaId,
+        code: dto.code,
+        name: dto.name,
+        seats: dto.seats ?? 4,
+        posX: dto.posX ?? 0,
+        posY: dto.posY ?? 0,
+        qrToken: randomBytes(24).toString('hex'),
+      },
+    });
+  }
+
+  async regenerateQr(user: AuthUser, tableId: string) {
+    const table = await this.requireTable(user, tableId);
+    return this.prisma.diningTable.update({
+      where: { id: table.id },
+      data: { qrToken: randomBytes(24).toString('hex') },
+    });
+  }
+
+  async openTable(
+    user: AuthUser,
+    tableId: string,
+    dto: { clientOrderId: string; idempotencyKey: string; guestCount?: number },
+  ) {
+    const table = await this.requireTable(user, tableId);
+    assertBranchAccess(user, table.branchId);
+    const shift = await this.shifts.requireOpenShift(user.tenantId, table.branchId);
+    const branch = await this.prisma.branch.findFirstOrThrow({
+      where: { id: table.branchId, tenantId: user.tenantId },
+    });
+    const orderNo = `${branch.code}-${String((await this.prisma.order.count({ where: { tenantId: user.tenantId, branchId: table.branchId } })) + 1).padStart(4, '0')}-${randomUUID().slice(0, 4)}`;
+
+    try {
+      const result = await this.prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT id FROM tables WHERE id = ${tableId} AND tenant_id = ${user.tenantId} FOR UPDATE`;
+        const current = await tx.diningTable.findFirstOrThrow({ where: { id: tableId, tenantId: user.tenantId } });
+        const open = await tx.order.findFirst({
+          where: {
+            tenantId: user.tenantId,
+            tableId,
+            status: { in: ['OPEN', 'HELD'] },
+          },
+        });
+        if (open) throw new ConflictException('Bàn đang có bill mở (BR-01)');
+        if (current.status !== 'EMPTY' && current.status !== 'CLEANING' && current.status !== 'RESERVED') {
+          throw new ConflictException('Bàn không ở trạng thái trống');
+        }
+
+        const order = await tx.order.create({
+          data: {
+            tenantId: user.tenantId,
+            branchId: table.branchId,
+            shiftId: shift.id,
+            tableId,
+            orderNo,
+            clientOrderId: dto.clientOrderId,
+            idempotencyKey: dto.idempotencyKey,
+            orderType: 'DINE_IN',
+            createdById: user.sub,
+          },
+        });
+        await tx.diningTable.update({ where: { id: tableId }, data: { status: 'SERVING' } });
+        await tx.tableSession.create({
+          data: {
+            tenantId: user.tenantId,
+            branchId: table.branchId,
+            tableId,
+            orderId: order.id,
+            guestCount: dto.guestCount,
+          },
+        });
+        return order;
+      });
+      await this.audit.append({
+        tenantId: user.tenantId,
+        branchId: table.branchId,
+        actorId: user.sub,
+        action: 'TABLE_OPEN',
+        entityType: 'DiningTable',
+        entityId: tableId,
+        afterJson: { orderId: result.id },
+      });
+      return this.orders.get(user, result.id);
+    } catch (err) {
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
+        const meta = err.meta as { target?: string[] };
+        if (meta.target?.includes('orders_one_open_bill_per_table_idx') || meta.target?.includes('table_id')) {
+          throw new ConflictException('Bàn đang có bill mở (BR-01)');
+        }
+      }
+      throw err;
+    }
+  }
+
+  async clearTable(user: AuthUser, tableId: string) {
+    const table = await this.requireTable(user, tableId);
+    assertBranchAccess(user, table.branchId);
+    const open = await this.prisma.order.findFirst({
+      where: { tenantId: user.tenantId, tableId, status: { in: ['OPEN', 'HELD'] } },
+    });
+    if (open) throw new BadRequestException('Bill chưa thanh toán, không dọn bàn');
+    return this.prisma.diningTable.update({
+      where: { id: tableId },
+      data: { status: 'EMPTY' },
+    });
+  }
+
+  async holdLine(user: AuthUser, orderId: string, lineId: string, hold: boolean) {
+    await this.requireTableOrder(user, orderId);
+    await this.prisma.orderLine.updateMany({
+      where: {
+        id: lineId,
+        orderId,
+        tenantId: user.tenantId,
+        kitchenLineStatus: hold ? 'NEW' : 'HELD',
+      },
+      data: { kitchenLineStatus: hold ? 'HELD' : 'NEW' },
+    });
+    return this.orders.get(user, orderId);
+  }
+
+  async sendKitchen(
+    user: AuthUser,
+    orderId: string,
+    dto: { idempotencyKey: string; lineIds?: string[] },
+  ) {
+    const order = await this.requireTableOrder(user, orderId);
+    const cached = await this.prisma.kitchenSendBatch.findFirst({
+      where: { tenantId: user.tenantId, idempotencyKey: dto.idempotencyKey },
+    });
+    if (cached) {
+      if (cached.orderId !== orderId) throw new ConflictException('Idempotency key đã dùng cho đơn khác');
+      return { batchId: cached.id, ticketIds: cached.ticketIdsJson };
+    }
+
+    const batchId = randomUUID();
+    const out = await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM orders WHERE id = ${orderId} AND tenant_id = ${user.tenantId} FOR UPDATE`;
+      const lines = await tx.orderLine.findMany({
+        where: {
+          tenantId: user.tenantId,
+          orderId,
+          ...(dto.lineIds?.length ? { id: { in: dto.lineIds } } : {}),
+          kitchenLineStatus: { in: SENDABLE },
+        },
+      });
+      if (!lines.length) throw new BadRequestException('Không có dòng món mới để gửi bếp');
+
+      const byStation = new Map<string, typeof lines>();
+      for (const line of lines) {
+        if (!line.stationId) throw new BadRequestException(`Món ${line.itemName} chưa gán trạm bếp`);
+        const arr = byStation.get(line.stationId) ?? [];
+        arr.push(line);
+        byStation.set(line.stationId, arr);
+      }
+
+      const ticketIds: string[] = [];
+      let ticketNo =
+        (await tx.kitchenTicket.count({ where: { tenantId: user.tenantId, branchId: order.branchId } })) + 1;
+
+      for (const [stationId, stationLines] of byStation) {
+        const ticket = await tx.kitchenTicket.create({
+          data: {
+            tenantId: user.tenantId,
+            branchId: order.branchId,
+            stationId,
+            orderId,
+            batchId,
+            ticketNo: ticketNo++,
+          },
+        });
+        ticketIds.push(ticket.id);
+        for (const line of stationLines) {
+          await tx.orderLine.update({
+            where: { id: line.id },
+            data: {
+              kitchenLineStatus: 'SENT',
+              kitchenBatchId: batchId,
+              kitchenSentAt: new Date(),
+            },
+          });
+          await tx.kitchenTicketLine.create({
+            data: {
+              tenantId: user.tenantId,
+              ticketId: ticket.id,
+              orderLineId: line.id,
+              qty: line.qty,
+              status: 'SENT',
+            },
+          });
+        }
+      }
+
+      await tx.kitchenSendBatch.create({
+        data: {
+          tenantId: user.tenantId,
+          orderId,
+          idempotencyKey: dto.idempotencyKey,
+          ticketIdsJson: ticketIds,
+        },
+      });
+      return { batchId, ticketIds };
+    });
+
+    for (const stationId of new Set(
+      (
+        await this.prisma.kitchenTicket.findMany({
+          where: { id: { in: out.ticketIds } },
+          select: { stationId: true },
+        })
+      ).map((t) => t.stationId),
+    )) {
+      this.kdsEvents.emit(user.tenantId, order.branchId, { type: 'SNAPSHOT', stationId });
+    }
+
+    try {
+      await this.print.enqueueKitchenByBatch(user, orderId, out.batchId);
+    } catch {
+      /* print bridge optional in tests */
+    }
+
+    await this.audit.append({
+      tenantId: user.tenantId,
+      branchId: order.branchId,
+      actorId: user.sub,
+      action: 'KITCHEN_SEND',
+      entityType: 'Order',
+      entityId: orderId,
+      afterJson: out,
+    });
+    return out;
+  }
+
+  async voidSentLine(
+    user: AuthUser,
+    orderId: string,
+    lineId: string,
+    dto: { reason: string; managerPin: string },
+  ) {
+    if (!dto.reason?.trim()) throw new BadRequestException('Huỷ món bắt buộc có lý do');
+    const order = await this.requireTableOrder(user, orderId);
+    await this.auth.verifyManagerPinLimited(user.tenantId, order.branchId, dto.managerPin);
+
+    const line = await this.prisma.orderLine.findFirst({
+      where: { id: lineId, orderId, tenantId: user.tenantId },
+      include: { options: true },
+    });
+    if (!line) throw new NotFoundException('Không tìm thấy dòng món');
+    if (!['SENT', 'IN_PROGRESS', 'DONE'].includes(line.kitchenLineStatus)) {
+      throw new BadRequestException('Chỉ huỷ món đã gửi bếp');
+    }
+    const wasteRatio = VOID_WASTE[line.kitchenLineStatus];
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.orderLine.update({
+        where: { id: lineId },
+        data: { kitchenLineStatus: 'VOIDED', lineTotal: toDecimal(0), unitPrice: toDecimal(0) },
+      });
+      await tx.kitchenTicketLine.updateMany({
+        where: { tenantId: user.tenantId, orderLineId: lineId },
+        data: { status: 'VOIDED' },
+      });
+    });
+
+    if (wasteRatio > 0) {
+      await this.inventory.kitchenWasteForOrderLine(user, order.branchId, line, wasteRatio, dto.reason);
+    }
+
+    this.kdsEvents.emit(user.tenantId, order.branchId, {
+      type: 'LINE_UPDATED',
+      stationId: line.stationId ?? '',
+      lineId,
+    });
+    await this.orders.get(user, orderId);
+    return { lineId, wasteRatio };
+  }
+
+  async interimBill(user: AuthUser, orderId: string) {
+    const order = await this.requireTableOrder(user, orderId);
+    const unsent = await this.prisma.orderLine.count({
+      where: { tenantId: user.tenantId, orderId, kitchenLineStatus: { in: ['NEW', 'HELD'] } },
+    });
+    if (unsent > 0) throw new BadRequestException('Còn món chưa gửi bếp');
+    await this.prisma.$transaction(async (tx) => {
+      await tx.order.update({
+        where: { id: orderId },
+        data: { awaitingPayment: true },
+      });
+      if (order.tableId) {
+        await tx.diningTable.update({
+          where: { id: order.tableId },
+          data: { status: 'AWAITING_PAYMENT' },
+        });
+      }
+    });
+    try {
+      await this.print.enqueueInterimBill(user, orderId);
+    } catch {
+      /* optional */
+    }
+    return this.orders.get(user, orderId);
+  }
+
+  async remakeLine(user: AuthUser, orderId: string, lineId: string, dto: { reason: string }) {
+    if (!dto.reason?.trim()) throw new BadRequestException('Remake bắt buộc có lý do');
+    const order = await this.requireTableOrder(user, orderId);
+    const origin = await this.prisma.orderLine.findFirst({
+      where: { id: lineId, orderId, tenantId: user.tenantId },
+      include: { options: true },
+    });
+    if (!origin) throw new NotFoundException('Không tìm thấy dòng món');
+
+    const created = await this.prisma.$transaction(async (tx) => {
+      const row = await tx.orderLine.create({
+        data: {
+          tenantId: user.tenantId,
+          orderId,
+          menuItemId: origin.menuItemId,
+          variantId: origin.variantId,
+          itemName: origin.itemName,
+          variantName: origin.variantName,
+          qty: origin.qty,
+          unitPrice: toDecimal(0),
+          lineTotal: toDecimal(0),
+          isComplimentary: true,
+          remakeOfLineId: origin.id,
+          stationId: origin.stationId,
+          slaMinutes: origin.slaMinutes,
+          kitchenLineStatus: 'NEW',
+          note: dto.reason,
+          options: {
+            create: origin.options.map((o) => ({
+              tenantId: user.tenantId,
+              optionId: o.optionId,
+              groupName: o.groupName,
+              nameSnapshot: o.nameSnapshot,
+              priceDelta: toDecimal(0),
+            })),
+          },
+        },
+      });
+      return row;
+    });
+
+    await this.sendKitchen(user, orderId, { idempotencyKey: `remake-${created.id}` });
+    await this.inventory.kitchenWasteForOrderLine(user, order.branchId, origin, 1, `Remake: ${dto.reason}`);
+    return this.orders.get(user, orderId);
+  }
+
+  async transferTable(user: AuthUser, orderId: string, targetTableId: string) {
+    const order = await this.requireTableOrder(user, orderId);
+    const target = await this.requireTable(user, targetTableId);
+    if (target.branchId !== order.branchId) throw new BadRequestException('Khác chi nhánh');
+    const busy = await this.prisma.order.findFirst({
+      where: {
+        tenantId: user.tenantId,
+        tableId: targetTableId,
+        status: { in: ['OPEN', 'HELD'] },
+      },
+    });
+    if (busy) throw new ConflictException('Bàn đích đang có bill — hãy gộp bill');
+    await this.prisma.$transaction(async (tx) => {
+      if (order.tableId) {
+        await tx.diningTable.update({ where: { id: order.tableId }, data: { status: 'EMPTY' } });
+      }
+      await tx.order.update({ where: { id: orderId }, data: { tableId: targetTableId } });
+      await tx.diningTable.update({ where: { id: targetTableId }, data: { status: 'SERVING' } });
+      await tx.tableSession.updateMany({
+        where: { tenantId: user.tenantId, orderId, closedAt: null },
+        data: { tableId: targetTableId },
+      });
+    });
+    return this.orders.get(user, orderId);
+  }
+
+  async mergeOrders(user: AuthUser, targetOrderId: string, sourceOrderId: string) {
+    const [target, source] = await Promise.all([
+      this.requireTableOrder(user, targetOrderId),
+      this.requireTableOrder(user, sourceOrderId),
+    ]);
+    if (target.branchId !== source.branchId || target.shiftId !== source.shiftId) {
+      throw new BadRequestException('Chỉ gộp bill cùng chi nhánh và cùng ca');
+    }
+    await this.prisma.$transaction(async (tx) => {
+      await tx.orderLine.updateMany({
+        where: { tenantId: user.tenantId, orderId: source.id },
+        data: { orderId: target.id },
+      });
+      await tx.order.update({
+        where: { id: source.id },
+        data: { status: 'CANCELLED', mergedIntoOrderId: target.id },
+      });
+      if (source.tableId) {
+        await tx.diningTable.update({ where: { id: source.tableId }, data: { status: 'EMPTY' } });
+      }
+    });
+    return this.orders.get(user, target.id);
+  }
+
+  async splitOrder(
+    user: AuthUser,
+    orderId: string,
+    dto: { lineIds: string[]; clientOrderId: string; idempotencyKey: string },
+  ) {
+    const order = await this.requireTableOrder(user, orderId);
+    const lines = await this.prisma.orderLine.findMany({
+      where: { tenantId: user.tenantId, orderId, id: { in: dto.lineIds } },
+    });
+    if (!lines.length) throw new BadRequestException('Không có dòng để tách');
+    const branch = await this.prisma.branch.findFirstOrThrow({
+      where: { id: order.branchId, tenantId: user.tenantId },
+    });
+    const childNo = `${branch.code}-S-${randomUUID().slice(0, 8)}`;
+    const child = await this.prisma.$transaction(async (tx) => {
+      const created = await tx.order.create({
+        data: {
+          tenantId: user.tenantId,
+          branchId: order.branchId,
+          shiftId: order.shiftId,
+          tableId: order.tableId,
+          parentOrderId: order.id,
+          orderNo: childNo,
+          clientOrderId: dto.clientOrderId,
+          idempotencyKey: dto.idempotencyKey,
+          orderType: 'DINE_IN',
+          createdById: user.sub,
+        },
+      });
+      await tx.orderLine.updateMany({
+        where: { tenantId: user.tenantId, id: { in: dto.lineIds } },
+        data: { orderId: created.id },
+      });
+      return created;
+    });
+    return { parent: await this.orders.get(user, orderId), child: await this.orders.get(user, child.id) };
+  }
+
+  async splitBill(
+    user: AuthUser,
+    orderId: string,
+    mode: 'BY_ITEM' | 'BY_HEAD' | 'BY_AMOUNT',
+    parts: number,
+    lineIdsPerPart?: string[][],
+  ) {
+    const order = await this.requireTableOrder(user, orderId);
+    const fresh = await this.orders.get(user, orderId);
+    const total = toNumber(fresh.grandTotal);
+    if (parts < 2) throw new BadRequestException('Chia ít nhất 2 phần');
+    const children: Array<{ clientOrderId: string; idempotencyKey: string; amount: number; lineIds?: string[] }> =
+      [];
+
+    if (mode === 'BY_ITEM') {
+      if (!lineIdsPerPart?.length || lineIdsPerPart.length !== parts) {
+        throw new BadRequestException('BY_ITEM cần danh sách lineIds cho từng phần');
+      }
+      for (let i = 0; i < parts; i++) {
+        const slice = await this.prisma.orderLine.findMany({
+          where: { tenantId: user.tenantId, orderId, id: { in: lineIdsPerPart[i] } },
+        });
+        const amount = slice.reduce((s, l) => s + toNumber(l.lineTotal), 0);
+        children.push({
+          clientOrderId: randomUUID(),
+          idempotencyKey: randomUUID(),
+          amount,
+          lineIds: lineIdsPerPart[i],
+        });
+      }
+    } else if (mode === 'BY_HEAD') {
+      const base = Math.floor(total / parts);
+      let remainder = total - base * parts;
+      for (let i = 0; i < parts; i++) {
+        const bump = remainder > 0 ? 1 : 0;
+        if (bump) remainder -= 1;
+        children.push({ clientOrderId: randomUUID(), idempotencyKey: randomUUID(), amount: base + bump });
+      }
+    } else {
+      const ratios = Array.from({ length: parts }, () => 1 / parts);
+      let allocated = 0;
+      for (let i = 0; i < parts; i++) {
+        const amt = i === parts - 1 ? total - allocated : Math.round(total * ratios[i]);
+        allocated += amt;
+        children.push({ clientOrderId: randomUUID(), idempotencyKey: randomUUID(), amount: amt });
+      }
+    }
+
+    const sum = children.reduce((s, c) => s + c.amount, 0);
+    if (sum !== total) throw new BadRequestException('Tổng các phần chia không khớp bill gốc');
+
+    const createdChildren = [];
+    for (const child of children) {
+      if (child.lineIds?.length) {
+        const { child: co } = await this.splitOrder(user, orderId, {
+          lineIds: child.lineIds,
+          clientOrderId: child.clientOrderId,
+          idempotencyKey: child.idempotencyKey,
+        });
+        createdChildren.push({ order: co, targetAmount: child.amount });
+      } else {
+        createdChildren.push({ order: fresh, targetAmount: child.amount, note: 'amount-only split marker' });
+      }
+    }
+    return { parentOrderId: orderId, parts: createdChildren, grandTotal: total };
+  }
+
+  async recordTip(
+    user: AuthUser,
+    orderId: string,
+    dto: { amount: number; pool?: 'PERSONAL' | 'SHARED'; employeeId?: string; note?: string },
+  ) {
+    if (!(dto.amount > 0)) throw new BadRequestException('Tip phải dương');
+    const order = await this.prisma.order.findFirst({
+      where: { id: orderId, tenantId: user.tenantId },
+    });
+    if (!order) throw new NotFoundException('Không tìm thấy đơn');
+    assertBranchAccess(user, order.branchId);
+    return this.prisma.tip.create({
+      data: {
+        tenantId: user.tenantId,
+        branchId: order.branchId,
+        orderId,
+        shiftId: order.shiftId,
+        amount: toDecimal(dto.amount),
+        pool: dto.pool ?? 'PERSONAL',
+        employeeId: dto.employeeId,
+        note: dto.note,
+        createdById: user.sub,
+      },
+    });
+  }
+
+  async kdsTickets(user: AuthUser, stationId: string) {
+    const station = await this.prisma.kitchenStation.findFirst({
+      where: { id: stationId, tenantId: user.tenantId },
+    });
+    if (!station) throw new NotFoundException('Không tìm thấy trạm');
+    assertBranchAccess(user, station.branchId);
+    return this.prisma.kitchenTicket.findMany({
+      where: {
+        tenantId: user.tenantId,
+        stationId,
+        status: { in: ['OPEN', 'IN_PROGRESS'] },
+      },
+      include: {
+        lines: { include: { orderLine: { select: { itemName: true, variantName: true, note: true, slaMinutes: true, kitchenSentAt: true } } } },
+        order: { select: { orderNo: true, tableId: true } },
+      },
+      orderBy: { createdAt: 'asc' },
+    });
+  }
+
+  async kdsAcceptLine(user: AuthUser, ticketLineId: string) {
+    return this.kdsTransition(user, ticketLineId, 'IN_PROGRESS', ['SENT']);
+  }
+
+  async kdsDoneLine(user: AuthUser, ticketLineId: string) {
+    return this.kdsTransition(user, ticketLineId, 'DONE', ['IN_PROGRESS']);
+  }
+
+  async kdsServeLine(user: AuthUser, ticketLineId: string) {
+    const row = await this.kdsTransition(user, ticketLineId, 'SERVED', ['DONE']);
+    await this.prisma.orderLine.updateMany({
+      where: { tenantId: user.tenantId, id: row.orderLineId },
+      data: { kitchenServedAt: new Date() },
+    });
+    return row;
+  }
+
+  private async kdsTransition(
+    user: AuthUser,
+    ticketLineId: string,
+    to: KitchenLineStatus,
+    from: KitchenLineStatus[],
+  ) {
+    const tl = await this.prisma.kitchenTicketLine.findFirst({
+      where: { id: ticketLineId, tenantId: user.tenantId },
+      include: { ticket: true },
+    });
+    if (!tl) throw new NotFoundException('Không tìm thấy dòng KDS');
+    assertBranchAccess(user, tl.ticket.branchId);
+    if (!from.includes(tl.status)) {
+      throw new BadRequestException('Chuyển trạng thái KDS không hợp lệ');
+    }
+    const now = new Date();
+    const updated = await this.prisma.$transaction(async (tx) => {
+      await tx.kitchenTicketLine.update({
+        where: { id: ticketLineId },
+        data: {
+          status: to,
+          acceptedAt: to === 'IN_PROGRESS' ? now : undefined,
+          doneAt: to === 'DONE' ? now : undefined,
+          servedAt: to === 'SERVED' ? now : undefined,
+        },
+      });
+      await tx.orderLine.update({
+        where: { id: tl.orderLineId },
+        data: {
+          kitchenLineStatus: to,
+          kitchenDoneAt: to === 'DONE' ? now : undefined,
+        },
+      });
+      return tx.kitchenTicketLine.findFirstOrThrow({
+        where: { id: ticketLineId },
+        include: { ticket: true },
+      });
+    });
+    this.kdsEvents.emit(user.tenantId, tl.ticket.branchId, {
+      type: 'LINE_UPDATED',
+      stationId: tl.ticket.stationId,
+      lineId: tl.orderLineId,
+    });
+    return updated;
+  }
+
+  slaState(sentAt: Date | null, slaMinutes: number | null) {
+    if (!sentAt || !slaMinutes) return 'OK';
+    const elapsedMin = (Date.now() - sentAt.getTime()) / 60_000;
+    const ratio = elapsedMin / slaMinutes;
+    if (ratio >= 1) return 'RED';
+    if (ratio >= 0.8) return 'YELLOW';
+    return 'OK';
+  }
+
+  private async requireTable(user: AuthUser, tableId: string) {
+    const table = await this.prisma.diningTable.findFirst({
+      where: { id: tableId, tenantId: user.tenantId },
+    });
+    if (!table) throw new NotFoundException('Không tìm thấy bàn');
+    return table;
+  }
+
+  private async requireTableOrder(user: AuthUser, orderId: string) {
+    const order = await this.prisma.order.findFirst({
+      where: { id: orderId, tenantId: user.tenantId },
+    });
+    if (!order?.tableId) throw new BadRequestException('Đơn không gắn bàn');
+    assertBranchAccess(user, order.branchId);
+    return order;
+  }
+
+  assertPosSell(user: AuthUser) {
+    if (!POS_SELL_ROLES.includes(user.roleCode) && user.roleCode !== 'BARISTA') {
+      throw new ForbiddenException('Không có quyền');
+    }
+  }
+}

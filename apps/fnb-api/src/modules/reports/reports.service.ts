@@ -443,4 +443,60 @@ export class ReportsService {
       body: toCsv(headers, rows),
     };
   }
+
+  /** FN-1504 — bar/kitchen speed by station and item */
+  async kitchenSpeed(user: AuthUser, q: { from: string; to: string; branchId?: string }) {
+    const branchWhere = this.branchFilter(user, q.branchId);
+    const from = new Date(q.from);
+    const to = new Date(`${q.to}T23:59:59.999Z`);
+    const lines = await this.prisma.kitchenTicketLine.findMany({
+      where: {
+        tenantId: user.tenantId,
+        doneAt: { gte: from, lte: to },
+        ticket: { tenantId: user.tenantId, ...branchWhere },
+      },
+      include: {
+        orderLine: { select: { itemName: true, slaMinutes: true, kitchenSentAt: true } },
+        ticket: { include: { station: true } },
+      },
+    });
+    const byStation = new Map<
+      string,
+      { station: string; count: number; avgPrepMin: number; latePct: number; remakes: number }
+    >();
+    let late = 0;
+    for (const l of lines) {
+      if (!l.acceptedAt || !l.doneAt) continue;
+      const prepMin = (l.doneAt.getTime() - l.acceptedAt.getTime()) / 60_000;
+      const sla = l.orderLine.slaMinutes ?? 15;
+      const sent = l.orderLine.kitchenSentAt ?? l.acceptedAt;
+      const totalMin = (l.doneAt.getTime() - sent.getTime()) / 60_000;
+      if (totalMin > sla) late++;
+      const key = l.ticket.station.code;
+      const cur = byStation.get(key) ?? {
+        station: l.ticket.station.name,
+        count: 0,
+        avgPrepMin: 0,
+        latePct: 0,
+        remakes: 0,
+      };
+      cur.count++;
+      cur.avgPrepMin += prepMin;
+      byStation.set(key, cur);
+    }
+    const stations = [...byStation.values()].map((s) => ({
+      ...s,
+      avgPrepMin: s.count ? Math.round((s.avgPrepMin / s.count) * 10) / 10 : 0,
+      latePct: s.count ? Math.round((late / lines.length) * 1000) / 10 : 0,
+    }));
+    const remakes = await this.prisma.orderLine.count({
+      where: {
+        tenantId: user.tenantId,
+        remakeOfLineId: { not: null },
+        createdAt: { gte: from, lte: to },
+        order: { tenantId: user.tenantId, ...branchWhere },
+      },
+    });
+    return { from: q.from, to: q.to, stations, remakeCount: remakes, sampleSize: lines.length };
+  }
 }

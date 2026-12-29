@@ -6,6 +6,7 @@ export const FEATURE_CODES = [
   'BUSINESS',
   'PROMOTIONS',
   'AI_AGENT',
+  'TABLES_KDS',
 ] as const;
 
 export type FeatureCode = (typeof FEATURE_CODES)[number];
@@ -18,6 +19,7 @@ export const FEATURE_LABELS: Record<FeatureCode, string> = {
   BUSINESS: 'Kinh doanh & KPI',
   PROMOTIONS: 'Khuyến mãi',
   AI_AGENT: 'AI Agent',
+  TABLES_KDS: 'Sơ đồ bàn & KDS',
 };
 
 /** POS is the core of every plan and cannot be switched off. */
@@ -35,6 +37,8 @@ const ROUTE_FEATURES: Array<[RegExp, FeatureCode]> = [
   [/^\/api\/reports\/inventory(\/|$)/, 'INVENTORY'],
   // Shift cash reconciliation is POS core; P&L and /finance/* stay behind FINANCE.
   [/^\/api\/ai-agent(\/|$)/, 'AI_AGENT'],
+  [/^\/api\/tables-kds(\/|$)/, 'TABLES_KDS'],
+  [/^\/api\/reports\/kitchen(\/|$)/, 'TABLES_KDS'],
 ];
 
 /** `/reports/export`: inventory needs INVENTORY; cash export is POS core (no feature gate). */

@@ -662,12 +662,12 @@ const PLANS = [
   {
     code: 'PRO', name: 'Pro', priceMonthly: 699000, priceYearly: 6990000,
     maxBranches: 5, maxPosDevices: 10,
-    featuresJson: ['POS', 'INVENTORY', 'FINANCE', 'HRM', 'BUSINESS', 'PROMOTIONS'], sortOrder: 2,
+    featuresJson: ['POS', 'INVENTORY', 'FINANCE', 'HRM', 'BUSINESS', 'PROMOTIONS', 'TABLES_KDS'], sortOrder: 2,
   },
   {
     code: 'CHAIN', name: 'Chain', priceMonthly: 1499000, priceYearly: 14990000,
     maxBranches: null, maxPosDevices: null,
-    featuresJson: ['POS', 'INVENTORY', 'FINANCE', 'HRM', 'BUSINESS', 'PROMOTIONS', 'AI_AGENT'], sortOrder: 3,
+    featuresJson: ['POS', 'INVENTORY', 'FINANCE', 'HRM', 'BUSINESS', 'PROMOTIONS', 'AI_AGENT', 'TABLES_KDS'], sortOrder: 3,
   },
 ];
 

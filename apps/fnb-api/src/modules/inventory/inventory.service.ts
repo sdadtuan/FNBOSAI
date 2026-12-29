@@ -389,6 +389,45 @@ export class InventoryService {
     return posted;
   }
 
+  /** Kitchen void/remake waste as a fraction of one order line BOM (0–1). */
+  async kitchenWasteForOrderLine(
+    user: AuthUser,
+    branchId: string,
+    line: {
+      menuItemId: string;
+      variantId: string | null;
+      qty: number;
+      itemName: string;
+      options: { optionId: string; nameSnapshot: string }[];
+    },
+    wasteRatio: number,
+    reason: string,
+  ) {
+    if (!(wasteRatio > 0)) return null;
+    const usage = new Map<string, number>();
+    const recipe = await this.activeRecipe(user.tenantId, line.menuItemId, line.variantId, null);
+    if (!recipe) return null;
+    const mult = (1 + toNumber(recipe.wastePct) / 100) * wasteRatio * line.qty;
+    const add = (ingredientId: string, qtyBase: number) => {
+      usage.set(ingredientId, (usage.get(ingredientId) ?? 0) + qtyBase);
+    };
+    for (const rl of recipe.lines) add(rl.ingredientId, toNumber(rl.qtyBase) * mult);
+    for (const opt of line.options) {
+      const option = await this.prisma.option.findFirst({
+        where: { id: opt.optionId, tenantId: user.tenantId },
+        include: { optionGroup: true },
+      });
+      if (option?.optionGroup.kind !== 'TOPPING') continue;
+      const topping = await this.activeRecipe(user.tenantId, null, null, opt.optionId);
+      if (topping) {
+        for (const rl of topping.lines) add(rl.ingredientId, toNumber(rl.qtyBase));
+      }
+    }
+    const lines = [...usage.entries()].map(([ingredientId, qtyBase]) => ({ ingredientId, qtyBase }));
+    if (!lines.length) return null;
+    return this.waste(user, { branchId, reason, lines });
+  }
+
   async waste(
     user: AuthUser,
     dto: { branchId: string; reason: string; occurredAt?: string; lines: { ingredientId: string; qtyBase: number }[] },
@@ -548,6 +587,8 @@ export class InventoryService {
 
     const usage = new Map<string, { qty: number; costHint: number }>();
     for (const line of order.lines) {
+      if (line.kitchenLineStatus === 'VOIDED') continue;
+      if (line.isComplimentary && line.remakeOfLineId) continue;
       const item = await tx.menuItem.findFirst({
         where: { id: line.menuItemId, tenantId: ctx.tenantId },
       });

@@ -60,5 +60,6 @@ import { OutboxWorker } from './print/outbox.worker';
     MenuIoService,
     PromotionsService,
   ],
+  exports: [OrdersService, ShiftsService, PricingService, PrintService, PromotionsService],
 })
 export class PosModule {}

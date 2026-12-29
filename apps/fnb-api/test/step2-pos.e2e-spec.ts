@@ -1,7 +1,7 @@
 import { INestApplication } from '@nestjs/common';
 import { randomUUID } from 'crypto';
 import request from 'supertest';
-import { createApp, login, prismaOf } from './helpers';
+import { createApp, login, prismaOf, purgeOrdersForTenant } from './helpers';
 
 describe('Step 2 POS payment, shift, print, tenant isolation', () => {
   let app: INestApplication;
@@ -22,9 +22,7 @@ describe('Step 2 POS payment, shift, print, tenant isolation', () => {
     await prisma.offlinePriceMismatch.deleteMany({ where: { tenantId: tenant.id } });
     await prisma.orderVoidRefund.deleteMany({ where: { tenantId: tenant.id } });
     await prisma.payment.deleteMany({ where: { tenantId: tenant.id } });
-    await prisma.orderLineOption.deleteMany({ where: { tenantId: tenant.id } });
-    await prisma.orderLine.deleteMany({ where: { tenantId: tenant.id } });
-    await prisma.order.deleteMany({ where: { tenantId: tenant.id } });
+    await purgeOrdersForTenant(prisma, tenant.id);
     await prisma.cashCount.deleteMany({ where: { tenantId: tenant.id } });
     await prisma.cashMovement.deleteMany({ where: { tenantId: tenant.id } });
     await prisma.shiftAdjustment.deleteMany({ where: { tenantId: tenant.id } });

@@ -45,6 +45,16 @@ export class ReportsController {
     return this.reports.inventory(user, { from, to, branchId });
   }
 
+  @Get('kitchen')
+  kitchen(
+    @CurrentUser() user: AuthUser,
+    @Query('from') from: string,
+    @Query('to') to: string,
+    @Query('branchId') branchId?: string,
+  ) {
+    return this.reports.kitchenSpeed(user, { from, to, branchId });
+  }
+
   @Get('cash')
   cash(
     @CurrentUser() user: AuthUser,

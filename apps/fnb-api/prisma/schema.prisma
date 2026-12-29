@@ -150,6 +150,14 @@ model Tenant {
   aiBriefs               AiBrief[]
   aiUsageLogs            AiUsageLog[]
   aiTenantBudget         AiTenantBudget?
+  areas                  Area[]
+  kitchenStations        KitchenStation[]
+  diningTables           DiningTable[]
+  tableSessions          TableSession[]
+  kitchenTickets         KitchenTicket[]
+  kitchenTicketLines     KitchenTicketLine[]
+  kitchenSendBatches     KitchenSendBatch[]
+  tips                   Tip[]
 
   @@map("tenants")
 }
@@ -198,6 +206,12 @@ model Branch {
   aiActionDrafts     AiActionDraft[]
   aiAnomalyAlerts    AiAnomalyAlert[]
   aiBriefs           AiBrief[]
+  areas              Area[]
+  kitchenStations    KitchenStation[]
+  diningTables       DiningTable[]
+  tableSessions      TableSession[]
+  kitchenTickets     KitchenTicket[]
+  tips               Tip[]
 
   @@unique([tenantId, code])
   @@index([tenantId])
@@ -237,6 +251,8 @@ model Employee {
   aiConversations  AiConversation[]
   aiDraftsReviewed AiActionDraft[]  @relation("AiDraftReviewer")
   aiAnomalyAlerts  AiAnomalyAlert[] @relation("AiAnomalyEmployee")
+  tipsReceived     Tip[]            @relation("TipEmployee")
+  tipsRecorded     Tip[]            @relation("TipCreatedBy")
 
   @@unique([tenantId, email])
   @@index([tenantId])
@@ -341,6 +357,7 @@ model MenuItem {
   basePrice  Int      @map("base_price")
   imageUrl   String?  @map("image_url")
   stationId  String?  @map("station_id")
+  slaMinutes Int?     @map("sla_minutes")
   trackStock Boolean  @default(true) @map("track_stock")
   isActive   Boolean  @default(true) @map("is_active")
   createdAt  DateTime @default(now()) @map("created_at")
@@ -348,6 +365,7 @@ model MenuItem {
 
   tenant           Tenant                 @relation(fields: [tenantId], references: [id])
   category         Category               @relation(fields: [categoryId], references: [id])
+  kitchenStation   KitchenStation?        @relation(fields: [stationId], references: [id])
   variants         ItemVariant[]
   optionGroups     MenuItemOptionGroup[]
   branchItemPrices BranchItemPrice[]
@@ -566,6 +584,7 @@ enum PrintJobType {
   RECEIPT
   BAR
   LABEL
+  KITCHEN
 }
 
 enum PrintJobStatus {
@@ -585,6 +604,36 @@ enum PrepStatus {
   QUEUED
   IN_PROGRESS
   DONE
+}
+
+enum TableStatus {
+  EMPTY
+  SERVING
+  AWAITING_PAYMENT
+  RESERVED
+  CLEANING
+}
+
+enum KitchenLineStatus {
+  NEW
+  HELD
+  SENT
+  IN_PROGRESS
+  DONE
+  SERVED
+  VOIDED
+}
+
+enum KitchenTicketStatus {
+  OPEN
+  IN_PROGRESS
+  DONE
+  CANCELLED
+}
+
+enum TipPool {
+  PERSONAL
+  SHARED
 }
 
 enum StockDocType {
@@ -716,6 +765,7 @@ model Shift {
   orders         Order[]
   payments       Payment[]
   adjustments    ShiftAdjustment[]
+  tips           Tip[]
 
   @@index([tenantId])
   @@index([tenantId, branchId, status])
@@ -782,6 +832,10 @@ model Order {
   stockNeedsReview Boolean     @default(false) @map("stock_needs_review")
   pendingPeriodReview Boolean  @default(false) @map("pending_period_review")
   pendingPaymentsJson Json?    @map("pending_payments_json")
+  tableId          String?     @map("table_id")
+  parentOrderId    String?     @map("parent_order_id")
+  mergedIntoOrderId String?    @map("merged_into_order_id")
+  awaitingPayment  Boolean     @default(false) @map("awaiting_payment")
   createdById      String      @map("created_by")
   createdAt        DateTime    @default(now()) @map("created_at")
   updatedAt        DateTime    @updatedAt @map("updated_at")
@@ -789,6 +843,11 @@ model Order {
   tenant      Tenant            @relation(fields: [tenantId], references: [id])
   branch      Branch            @relation(fields: [branchId], references: [id])
   shift       Shift             @relation(fields: [shiftId], references: [id])
+  diningTable DiningTable?      @relation(fields: [tableId], references: [id])
+  parentOrder Order?            @relation("OrderSplitTree", fields: [parentOrderId], references: [id])
+  childOrders Order[]           @relation("OrderSplitTree")
+  mergedInto  Order?            @relation("OrderMergeTarget", fields: [mergedIntoOrderId], references: [id])
+  mergedFrom  Order[]           @relation("OrderMergeTarget")
   createdBy   Employee          @relation("OrderCreatedBy", fields: [createdById], references: [id])
   lines       OrderLine[]
   payments    Payment[]
@@ -796,6 +855,10 @@ model Order {
   printJobs   PrintJob[]
   mismatches  OfflinePriceMismatch[]
   discounts   OrderDiscount[]
+  tableSessions TableSession[]
+  kitchenTickets KitchenTicket[]
+  kitchenSendBatches KitchenSendBatch[]
+  tips        Tip[]
 
   @@unique([tenantId, clientOrderId])
   @@unique([tenantId, idempotencyKey])
@@ -805,6 +868,7 @@ model Order {
   @@index([tenantId, branchId, paidAt])
   @@index([tenantId, status, paidAt])
   @@index([tenantId, shiftId, status])
+  @@index([tenantId, tableId])
   @@map("orders")
 }
 
@@ -826,11 +890,24 @@ model OrderLine {
   comboInstanceId String? @map("combo_instance_id")
   bomSnapshot  Json?    @map("bom_snapshot")
   prepStatus   PrepStatus @default(QUEUED) @map("prep_status")
+  kitchenLineStatus KitchenLineStatus @default(NEW) @map("kitchen_line_status")
+  stationId    String?  @map("station_id")
+  slaMinutes   Int?     @map("sla_minutes")
+  remakeOfLineId String? @map("remake_of_line_id")
+  isComplimentary Boolean @default(false) @map("is_complimentary")
+  kitchenBatchId String? @map("kitchen_batch_id")
+  kitchenSentAt DateTime? @map("kitchen_sent_at")
+  kitchenDoneAt DateTime? @map("kitchen_done_at")
+  kitchenServedAt DateTime? @map("kitchen_served_at")
   note         String?
   createdAt    DateTime @default(now()) @map("created_at")
 
   tenant  Tenant            @relation(fields: [tenantId], references: [id])
   order   Order             @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  kitchenStation KitchenStation? @relation(fields: [stationId], references: [id])
+  remakeOf  OrderLine?      @relation("OrderLineRemake", fields: [remakeOfLineId], references: [id])
+  remakes   OrderLine[]     @relation("OrderLineRemake")
+  kitchenTicketLines KitchenTicketLine[]
   options OrderLineOption[]
 
   @@index([tenantId])
@@ -2409,4 +2486,186 @@ model AiTenantBudget {
   tenant Tenant @relation(fields: [tenantId], references: [id])
 
   @@map("ai_tenant_budgets")
+}
+
+model Area {
+  id              String   @id @default(uuid())
+  tenantId        String   @map("tenant_id")
+  branchId        String   @map("branch_id")
+  code            String
+  name            String
+  surchargeJson   Json?    @map("surcharge_json")
+  serviceFeeJson  Json?    @map("service_fee_json")
+  sortOrder       Int      @default(0) @map("sort_order")
+  isActive        Boolean  @default(true) @map("is_active")
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+  branch Branch @relation(fields: [branchId], references: [id])
+  tables DiningTable[]
+
+  @@unique([tenantId, branchId, code])
+  @@index([tenantId])
+  @@index([tenantId, branchId])
+  @@map("areas")
+}
+
+model KitchenStation {
+  id         String   @id @default(uuid())
+  tenantId   String   @map("tenant_id")
+  branchId   String   @map("branch_id")
+  code       String
+  name       String
+  sortOrder  Int      @default(0) @map("sort_order")
+  isDefault  Boolean  @default(false) @map("is_default")
+  isActive   Boolean  @default(true) @map("is_active")
+  createdAt  DateTime @default(now()) @map("created_at")
+  updatedAt  DateTime @updatedAt @map("updated_at")
+
+  tenant     Tenant     @relation(fields: [tenantId], references: [id])
+  branch     Branch     @relation(fields: [branchId], references: [id])
+  menuItems  MenuItem[]
+  orderLines OrderLine[]
+  tickets    KitchenTicket[]
+
+  @@unique([tenantId, branchId, code])
+  @@index([tenantId])
+  @@index([tenantId, branchId])
+  @@map("kitchen_stations")
+}
+
+model DiningTable {
+  id        String      @id @default(uuid())
+  tenantId  String      @map("tenant_id")
+  branchId  String      @map("branch_id")
+  areaId    String?     @map("area_id")
+  code      String
+  name      String
+  seats     Int         @default(4)
+  shape     String      @default("RECT")
+  posX      Float       @default(0) @map("pos_x")
+  posY      Float       @default(0) @map("pos_y")
+  qrToken   String      @unique @map("qr_token")
+  status    TableStatus @default(EMPTY)
+  isActive  Boolean     @default(true) @map("is_active")
+  createdAt DateTime    @default(now()) @map("created_at")
+  updatedAt DateTime    @updatedAt @map("updated_at")
+
+  tenant   Tenant          @relation(fields: [tenantId], references: [id])
+  branch   Branch          @relation(fields: [branchId], references: [id])
+  area     Area?           @relation(fields: [areaId], references: [id])
+  orders   Order[]
+  sessions TableSession[]
+
+  @@unique([tenantId, branchId, code])
+  @@index([tenantId])
+  @@index([tenantId, branchId])
+  @@map("tables")
+}
+
+model TableSession {
+  id         String    @id @default(uuid())
+  tenantId   String    @map("tenant_id")
+  branchId   String    @map("branch_id")
+  tableId    String    @map("table_id")
+  orderId    String?   @map("order_id")
+  guestCount Int?      @map("guest_count")
+  openedAt   DateTime  @default(now()) @map("opened_at")
+  closedAt   DateTime? @map("closed_at")
+
+  tenant Tenant      @relation(fields: [tenantId], references: [id])
+  branch Branch      @relation(fields: [branchId], references: [id])
+  table  DiningTable @relation(fields: [tableId], references: [id])
+  order  Order?      @relation(fields: [orderId], references: [id])
+
+  @@index([tenantId])
+  @@index([tenantId, branchId])
+  @@index([tenantId, tableId])
+  @@map("table_sessions")
+}
+
+model KitchenTicket {
+  id         String              @id @default(uuid())
+  tenantId   String              @map("tenant_id")
+  branchId   String              @map("branch_id")
+  stationId  String              @map("station_id")
+  orderId    String              @map("order_id")
+  batchId    String              @map("batch_id")
+  status     KitchenTicketStatus @default(OPEN)
+  ticketNo   Int                 @map("ticket_no")
+  createdAt  DateTime            @default(now()) @map("created_at")
+  acceptedAt DateTime?           @map("accepted_at")
+  doneAt     DateTime?           @map("done_at")
+
+  tenant  Tenant              @relation(fields: [tenantId], references: [id])
+  branch  Branch              @relation(fields: [branchId], references: [id])
+  station KitchenStation      @relation(fields: [stationId], references: [id])
+  order   Order               @relation(fields: [orderId], references: [id])
+  lines   KitchenTicketLine[]
+
+  @@index([tenantId])
+  @@index([tenantId, stationId, status])
+  @@map("kitchen_tickets")
+}
+
+model KitchenTicketLine {
+  id          String            @id @default(uuid())
+  tenantId    String            @map("tenant_id")
+  ticketId    String            @map("ticket_id")
+  orderLineId String            @map("order_line_id")
+  qty         Int
+  status      KitchenLineStatus @default(SENT)
+  acceptedAt  DateTime?         @map("accepted_at")
+  doneAt      DateTime?         @map("done_at")
+  servedAt    DateTime?         @map("served_at")
+
+  tenant    Tenant        @relation(fields: [tenantId], references: [id])
+  ticket    KitchenTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  orderLine OrderLine     @relation(fields: [orderLineId], references: [id])
+
+  @@unique([tenantId, orderLineId])
+  @@index([tenantId])
+  @@map("kitchen_ticket_lines")
+}
+
+model KitchenSendBatch {
+  id             String   @id @default(uuid())
+  tenantId       String   @map("tenant_id")
+  orderId        String   @map("order_id")
+  idempotencyKey String   @map("idempotency_key")
+  ticketIdsJson  Json     @map("ticket_ids_json")
+  createdAt      DateTime @default(now()) @map("created_at")
+
+  tenant Tenant @relation(fields: [tenantId], references: [id])
+  order  Order  @relation(fields: [orderId], references: [id])
+
+  @@unique([tenantId, idempotencyKey])
+  @@index([tenantId, orderId])
+  @@map("kitchen_send_batches")
+}
+
+model Tip {
+  id         String   @id @default(uuid())
+  tenantId   String   @map("tenant_id")
+  branchId   String   @map("branch_id")
+  orderId    String   @map("order_id")
+  shiftId    String   @map("shift_id")
+  amount     Decimal  @db.Decimal(18, 0)
+  pool       TipPool  @default(PERSONAL)
+  employeeId String?  @map("employee_id")
+  note       String?
+  createdById String  @map("created_by")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  tenant    Tenant    @relation(fields: [tenantId], references: [id])
+  branch    Branch    @relation(fields: [branchId], references: [id])
+  order     Order     @relation(fields: [orderId], references: [id])
+  shift     Shift     @relation(fields: [shiftId], references: [id])
+  employee  Employee? @relation("TipEmployee", fields: [employeeId], references: [id])
+  createdBy Employee  @relation("TipCreatedBy", fields: [createdById], references: [id])
+
+  @@index([tenantId])
+  @@index([tenantId, branchId, createdAt])
+  @@map("tips")
 }

@@ -228,6 +228,73 @@ export class PrintService {
     return this.prisma.printJob.findFirst({ where: { id: created.id, tenantId: user.tenantId } });
   }
 
+  async enqueueKitchenByBatch(user: AuthUser, orderId: string, batchId: string) {
+    const order = await this.prisma.order.findFirst({
+      where: { id: orderId, tenantId: user.tenantId },
+      include: { lines: true, branch: true },
+    });
+    if (!order) return [];
+    const tickets = await this.prisma.kitchenTicket.findMany({
+      where: { tenantId: user.tenantId, orderId, batchId },
+      include: { station: true, lines: { include: { orderLine: true } } },
+    });
+    const printers = await this.prisma.printer.findMany({
+      where: { tenantId: user.tenantId, branchId: order.branchId, isActive: true },
+    });
+    const kitchenPrinter = printers.find((p) => p.type === 'BAR')?.id ?? null;
+    const jobs = [];
+    for (const t of tickets) {
+      jobs.push({
+        tenantId: user.tenantId,
+        branchId: order.branchId,
+        printerId: kitchenPrinter,
+        orderId,
+        jobType: 'KITCHEN' as PrintJobType,
+        payloadJson: {
+          title: `PHIẾU BẾP — ${t.station.name}`,
+          orderNo: order.orderNo,
+          station: t.station.code,
+          batchId,
+          lines: t.lines.map((l) => ({
+            name: l.orderLine.itemName,
+            qty: l.qty,
+            note: l.orderLine.note,
+          })),
+        },
+      });
+    }
+    if (jobs.length) await this.prisma.printJob.createMany({ data: jobs });
+    return jobs;
+  }
+
+  async enqueueInterimBill(user: AuthUser, orderId: string) {
+    const order = await this.prisma.order.findFirst({
+      where: { id: orderId, tenantId: user.tenantId },
+      include: { lines: { include: { options: true } }, branch: true },
+    });
+    if (!order) throw new NotFoundException('Không tìm thấy đơn');
+    const printers = await this.prisma.printer.findMany({
+      where: { tenantId: user.tenantId, branchId: order.branchId, isActive: true },
+    });
+    const printerId = printers.find((p) => p.type === 'RECEIPT')?.id ?? null;
+    await this.prisma.printJob.create({
+      data: {
+        tenantId: user.tenantId,
+        branchId: order.branchId,
+        printerId,
+        orderId,
+        jobType: 'RECEIPT',
+        payloadJson: {
+          title: 'TẠM TÍNH',
+          orderNo: order.orderNo,
+          branchName: order.branch.name,
+          grandTotal: toNumber(order.grandTotal),
+          lines: order.lines.map((l) => ({ name: l.itemName, qty: l.qty, lineTotal: toNumber(l.lineTotal) })),
+        },
+      },
+    });
+  }
+
   async simulateFail(user: AuthUser, orderId: string) {
     if (!isLocalOrTest()) {
       throw new ForbiddenException('Giả lập lỗi in chỉ bật ở môi trường test/local');

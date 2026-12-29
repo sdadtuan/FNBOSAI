@@ -35,6 +35,8 @@ const NAV = [
   { href: '/admin/menu-engineering', label: 'Menu Eng.', c1: '#FFB800', c2: '#FF7A00' },
   { href: '/admin/analytics', label: 'Phân tích', c1: '#0EA5E9', c2: '#7C3AED' },
   { href: '/admin/ai', label: 'Trợ lý AI', c1: '#7C3AED', c2: '#00C896' },
+  { href: '/admin/tables', label: 'Sơ đồ bàn', c1: '#F97316', c2: '#FACC15' },
+  { href: '/kds', label: 'KDS', c1: '#DC2626', c2: '#F97316' },
   { href: '/admin/promotions', label: 'Khuyến mãi', c1: '#E11D48', c2: '#FFB800' },
   { href: '/admin/branches', label: 'Chi nhánh', c1: '#00C896', c2: '#0EA5E9' },
   { href: '/admin/employees', label: 'Nhân viên', c1: '#7C3AED', c2: '#C026D3' },

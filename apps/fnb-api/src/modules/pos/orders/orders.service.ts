@@ -395,6 +395,10 @@ export class OrdersService {
       if (!locked || (locked.status !== 'OPEN' && locked.status !== 'HELD')) {
         throw new BadRequestException('Bill đã thanh toán không được sửa');
       }
+      const menuItem = await tx.menuItem.findFirst({
+        where: { id: quoted.menuItemId, tenantId: user.tenantId },
+        select: { stationId: true, slaMinutes: true },
+      });
       await tx.orderLine.create({
         data: {
           tenantId: user.tenantId,
@@ -408,6 +412,8 @@ export class OrdersService {
           lineTotal: toDecimal(quoted.lineTotal),
           priceSource: quoted.priceSource,
           note: quoted.note,
+          stationId: menuItem?.stationId ?? undefined,
+          slaMinutes: menuItem?.slaMinutes ?? undefined,
           options: {
             create: quoted.options.map((o) => ({
               tenantId: user.tenantId,
@@ -646,6 +652,18 @@ export class OrdersService {
         include: { lines: { select: { id: true } } },
       });
       if (!locked.lines.length) throw new BadRequestException('Đơn chưa có món');
+      if (locked.tableId) {
+        const unsent = await tx.orderLine.count({
+          where: {
+            tenantId: user.tenantId,
+            orderId: locked.id,
+            kitchenLineStatus: { in: ['NEW', 'HELD'] },
+          },
+        });
+        if (unsent > 0) {
+          throw new BadRequestException('Còn món chưa gửi bếp, không thể thanh toán');
+        }
+      }
       if (offline && toNumber(locked.grandTotal) <= 0) {
         throw new BadRequestException('Đơn đồng bộ chưa có tổng tiền hợp lệ');
       }

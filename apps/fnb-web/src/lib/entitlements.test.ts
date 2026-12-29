@@ -9,7 +9,7 @@ const base: SaasMe = {
   readOnly: false,
   plan: { code: 'PRO', name: 'Pro' },
   subscription: { endAt: '2027-01-01T00:00:00.000Z', graceEndsAt: '2027-01-08T00:00:00.000Z' },
-  features: { POS: true, HRM: true, FINANCE: true, BUSINESS: true, PROMOTIONS: true, INVENTORY: true, AI_AGENT: true },
+  features: { POS: true, HRM: true, FINANCE: true, BUSINESS: true, PROMOTIONS: true, INVENTORY: true, AI_AGENT: true, TABLES_KDS: true },
 };
 
 test('menus of a disabled module are hidden, others stay visible', () => {

@@ -46,6 +46,24 @@ export function prismaOf(app: INestApplication) {
   return app.get(PrismaService);
 }
 
+/** Removes dine-in / KDS rows that reference orders before bulk order deletes in e2e cleanup. */
+export async function purgeOrdersForTenant(prisma: PrismaService, tenantId: string) {
+  await prisma.kitchenTicketLine.deleteMany({ where: { tenantId } });
+  await prisma.kitchenTicket.deleteMany({ where: { tenantId } });
+  await prisma.kitchenSendBatch.deleteMany({ where: { tenantId } });
+  await prisma.tip.deleteMany({ where: { tenantId } });
+  await prisma.tableSession.deleteMany({ where: { tenantId } });
+  await prisma.printJob.deleteMany({ where: { tenantId } });
+  await prisma.offlinePriceMismatch.deleteMany({ where: { tenantId } });
+  await prisma.orderVoidRefund.deleteMany({ where: { tenantId } });
+  await prisma.payment.deleteMany({ where: { tenantId } });
+  await prisma.order.updateMany({
+    where: { tenantId },
+    data: { parentOrderId: null, mergedIntoOrderId: null, tableId: null },
+  });
+  await prisma.order.deleteMany({ where: { tenantId } });
+}
+
 export async function registerPosDevice(
   app: INestApplication,
   branchId: string,

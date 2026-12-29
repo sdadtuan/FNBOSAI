@@ -1,4 +1,12 @@
-export type FeatureCode = 'POS' | 'INVENTORY' | 'FINANCE' | 'HRM' | 'BUSINESS' | 'PROMOTIONS' | 'AI_AGENT';
+export type FeatureCode =
+  | 'POS'
+  | 'INVENTORY'
+  | 'FINANCE'
+  | 'HRM'
+  | 'BUSINESS'
+  | 'PROMOTIONS'
+  | 'AI_AGENT'
+  | 'TABLES_KDS';
 export type Features = Partial<Record<FeatureCode, boolean>>;
 export type SubscriptionState = 'UNMANAGED' | 'TRIAL' | 'ACTIVE' | 'GRACE' | 'READ_ONLY';
 
@@ -20,6 +28,7 @@ export const FEATURE_LABELS: Record<FeatureCode, string> = {
   BUSINESS: 'Kinh doanh & KPI',
   PROMOTIONS: 'Khuyến mãi',
   AI_AGENT: 'AI Agent',
+  TABLES_KDS: 'Sơ đồ bàn & KDS',
 };
 
 const HREF_FEATURES: Array<[string, FeatureCode]> = [
@@ -31,6 +40,9 @@ const HREF_FEATURES: Array<[string, FeatureCode]> = [
   ['/admin/analytics', 'BUSINESS'],
   ['/admin/promotions', 'PROMOTIONS'],
   ['/admin/ai', 'AI_AGENT'],
+  ['/admin/tables', 'TABLES_KDS'],
+  ['/admin/kitchen-stations', 'TABLES_KDS'],
+  ['/kds', 'TABLES_KDS'],
 ];
 
 export function featureForHref(href: string): FeatureCode | null {

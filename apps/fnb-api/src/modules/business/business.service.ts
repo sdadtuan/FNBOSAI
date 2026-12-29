@@ -507,10 +507,22 @@ export class BusinessService {
       select: { id: true, fullName: true, roleCode: true },
     });
     const names = new Map(employees.map((e) => [e.id, e]));
+    const tipRows = await this.prisma.tip.groupBy({
+      by: ['employeeId'],
+      where: {
+        tenantId: user.tenantId,
+        createdAt: { gte: new Date(from), lte: new Date(`${to}T23:59:59.999Z`) },
+        ...(q.branchId ? { branchId: q.branchId } : {}),
+      },
+      _sum: { amount: true },
+    });
+    const tipsByEmp = new Map(
+      tipRows.filter((t) => t.employeeId).map((t) => [t.employeeId!, Number(t._sum.amount ?? 0)]),
+    );
     return {
       from,
       to,
-      tipNote: 'Hệ thống chưa ghi nhận tiền tip trên thanh toán; cột tip sẽ có khi bật thu tip.',
+      tipNote: 'Tip ghi nhận qua POS nhà hàng; không tính vào doanh thu hay P&L.',
       rows: [...rows.entries()]
         .map(([employeeId, r]) => ({
           employeeId,
@@ -522,7 +534,7 @@ export class BusinessService {
           voids: r.voids,
           voidRatePct: pct(r.voids, r.bills + r.voids),
           manualDiscount: r.discount,
-          tips: null,
+          tips: tipsByEmp.get(employeeId) ?? 0,
         }))
         .sort((a, b) => b.revenue - a.revenue),
     };

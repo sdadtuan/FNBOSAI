@@ -10,6 +10,7 @@ import { HrmModule } from './modules/hrm/hrm.module';
 import { FinanceModule } from './modules/finance/finance.module';
 import { BusinessModule } from './modules/business/business.module';
 import { AiAgentModule } from './modules/ai-agent/ai-agent.module';
+import { TablesKdsModule } from './modules/tables-kds/tables-kds.module';
 import { SaasModule } from './modules/saas/saas.module';
 import { SuperAdminModule } from './modules/super-admin/super-admin.module';
 import { HealthController } from './health.controller';
@@ -28,6 +29,7 @@ import { HealthController } from './health.controller';
     FinanceModule,
     BusinessModule,
     AiAgentModule,
+    TablesKdsModule,
     SuperAdminModule,
   ],
   controllers: [HealthController],
