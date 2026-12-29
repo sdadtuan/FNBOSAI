@@ -12,6 +12,7 @@ import { FinanceService } from '../finance/finance.service';
 import { HrmService } from '../hrm/hrm.service';
 import { InventoryService } from '../inventory/inventory.service';
 import { EntitlementsService } from '../saas/entitlements.service';
+import { excludeSplitBillChildrenWhere } from '../../common/revenue-scope';
 import { allocate } from '../pos/promotions/promotion-engine';
 import {
   classifyMenu,
@@ -128,6 +129,7 @@ export class BusinessService {
       where: {
         tenantId,
         branchId: { in: ids },
+        ...excludeSplitBillChildrenWhere,
         status: { in: ['PAID', 'REFUNDED', 'VOIDED'] },
         paidAt: { gte: windowFrom, lte: upper },
       },

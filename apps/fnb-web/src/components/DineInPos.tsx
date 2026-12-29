@@ -351,13 +351,21 @@ export function DineInPos({ branchId, readOnly = false }: { branchId: string; re
 
   async function confirmSplitBill() {
     if (!orderId || !order || readOnly) return;
-    const body: { mode: typeof splitMode; parts: number; lineIdsPerPart?: string[][] } = {
+    const body: {
+      mode: typeof splitMode;
+      parts: number;
+      lineIdsPerPart?: string[][];
+      amounts?: number[];
+    } = {
       mode: splitMode,
       parts: splitCount,
     };
     if (splitMode === 'BY_ITEM') {
       body.parts = 2;
       body.lineIdsPerPart = [splitBuckets[0], splitBuckets[1] ?? []];
+    }
+    if (splitMode === 'BY_AMOUNT') {
+      body.amounts = splitPreview;
     }
     const res = await api<{ parts: SplitPart[] }>(`/tables-kds/orders/${orderId}/split-bill`, {
       method: 'POST',

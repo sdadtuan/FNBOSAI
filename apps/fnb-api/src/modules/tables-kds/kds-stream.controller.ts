@@ -35,9 +35,10 @@ export class KdsStreamController {
 
   @Get('stream')
   @Sse()
-  kdsStream(@Query('ticket') ticket: string, @Res({ passthrough: true }) res: Response) {
+  kdsStream(@Query('ticket') ticket: string | undefined, @Res({ passthrough: true }) res: Response) {
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('X-Accel-Buffering', 'no');
+    if (!ticket?.trim()) throw new UnauthorizedException('Thiếu vé stream');
     const ctx = this.tickets.verify(ticket);
     if (ctx.kind !== 'KDS' || !ctx.stationId) {
       throw new UnauthorizedException('Vé không dùng cho KDS');
@@ -47,9 +48,10 @@ export class KdsStreamController {
 
   @Get('pos-stream')
   @Sse()
-  posStream(@Query('ticket') ticket: string, @Res({ passthrough: true }) res: Response) {
+  posStream(@Query('ticket') ticket: string | undefined, @Res({ passthrough: true }) res: Response) {
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('X-Accel-Buffering', 'no');
+    if (!ticket?.trim()) throw new UnauthorizedException('Thiếu vé stream');
     const ctx = this.tickets.verify(ticket);
     if (ctx.kind !== 'POS') throw new UnauthorizedException('Vé không dùng cho POS');
     return this.events.streamPos(ctx.tenantId, ctx.branchId);

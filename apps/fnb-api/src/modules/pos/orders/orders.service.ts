@@ -17,6 +17,7 @@ import {
 } from '../../../common/types';
 import { assertBranchAccess, scopedBranchIds } from '../../../common/branch-scope';
 import { assertPeriodOpenForBranch, isPeriodClosedForBranch } from '../../../common/accounting-period';
+import { resolveKitchenStationId } from '../../../common/kitchen-station';
 import { serializeDecimals, toDecimal, toNumber } from '../../../common/money';
 import { PricingService, LineInput, QuotedLine } from '../pricing/pricing.service';
 import { ShiftsService } from '../shifts/shifts.service';
@@ -399,6 +400,12 @@ export class OrdersService {
         where: { id: quoted.menuItemId, tenantId: user.tenantId },
         select: { stationId: true, slaMinutes: true },
       });
+      const stationId = await resolveKitchenStationId(
+        tx,
+        user.tenantId,
+        locked!.branchId,
+        menuItem?.stationId ?? null,
+      );
       await tx.orderLine.create({
         data: {
           tenantId: user.tenantId,
@@ -412,7 +419,7 @@ export class OrdersService {
           lineTotal: toDecimal(quoted.lineTotal),
           priceSource: quoted.priceSource,
           note: quoted.note,
-          stationId: menuItem?.stationId ?? undefined,
+          stationId: stationId ?? undefined,
           slaMinutes: menuItem?.slaMinutes ?? undefined,
           options: {
             create: quoted.options.map((o) => ({
@@ -1105,6 +1112,9 @@ export class OrdersService {
     if (order.status !== 'OPEN' && order.status !== 'HELD') {
       throw new BadRequestException('Bill đã thanh toán không được sửa');
     }
+    if (order.isSplitHost) {
+      throw new BadRequestException('Bill đã chia — không sửa trực tiếp, thanh toán từng phần con');
+    }
     const shift = await this.prisma.shift.findFirst({
       where: { id: order.shiftId, tenantId: user.tenantId },
     });
@@ -1120,6 +1130,11 @@ export class OrdersService {
    */
   private async recalc(tenantId: string, orderId: string) {
     return this.prisma.$transaction((tx) => this.recalcLocked(tx, tenantId, orderId));
+  }
+
+  /** Used by tables-kds void/merge/split inside an open transaction. */
+  async recalcInTransaction(tx: Prisma.TransactionClient, tenantId: string, orderId: string) {
+    return this.recalcLocked(tx, tenantId, orderId);
   }
 
   /** Must run inside a transaction: the order row lock keeps totals from racing payment. */

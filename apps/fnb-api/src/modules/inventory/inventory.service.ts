@@ -420,7 +420,8 @@ export class InventoryService {
       if (option?.optionGroup.kind !== 'TOPPING') continue;
       const topping = await this.activeRecipe(user.tenantId, null, null, opt.optionId);
       if (topping) {
-        for (const rl of topping.lines) add(rl.ingredientId, toNumber(rl.qtyBase));
+        const topMult = (1 + toNumber(topping.wastePct) / 100) * wasteRatio * line.qty;
+        for (const rl of topping.lines) add(rl.ingredientId, toNumber(rl.qtyBase) * topMult);
       }
     }
     const lines = [...usage.entries()].map(([ingredientId, qtyBase]) => ({ ingredientId, qtyBase }));

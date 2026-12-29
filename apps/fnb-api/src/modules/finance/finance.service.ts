@@ -13,6 +13,7 @@ import { accountingPeriodOf, assertPeriodOpenForBranch } from '../../common/acco
 import { toNumber } from '../../common/money';
 import { toCsv, toExcelXml } from '../../common/export-safe';
 import { HrmService } from '../hrm/hrm.service';
+import { excludeSplitBillChildrenWhere } from '../../common/revenue-scope';
 
 const DEFAULT_CATEGORIES: Array<{
   name: string;
@@ -462,7 +463,13 @@ export class FinanceService {
     const to = new Date(from);
     to.setUTCMonth(to.getUTCMonth() + 1);
     const orders = await this.prisma.order.findMany({
-      where: { tenantId, branchId, status: { in: ['PAID', 'REFUNDED'] }, paidAt: { gte: from, lt: to } },
+      where: {
+        tenantId,
+        branchId,
+        ...excludeSplitBillChildrenWhere,
+        status: { in: ['PAID', 'REFUNDED'] },
+        paidAt: { gte: from, lt: to },
+      },
     });
     return orders.reduce((s, o) => s + toNumber(o.grandTotal) - toNumber(o.refundedTotal), 0);
   }
@@ -784,6 +791,7 @@ export class FinanceService {
       where: {
         tenantId,
         branchId: { in: branchIds },
+        ...excludeSplitBillChildrenWhere,
         status: { in: ['PAID', 'REFUNDED'] },
         paidAt: { gte: fromDt, lte: toDt },
       },

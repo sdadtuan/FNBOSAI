@@ -189,6 +189,12 @@ export class MenuService {
   async updateItem(user: AuthUser, id: string, dto: UpdateMenuItemDto) {
     const before = await this.ensureItem(user.tenantId, id);
     if (dto.categoryId) await this.ensureCategory(user.tenantId, dto.categoryId);
+    if (dto.stationId) {
+      const station = await this.prisma.kitchenStation.findFirst({
+        where: { id: dto.stationId, tenantId: user.tenantId, isActive: true },
+      });
+      if (!station) throw new BadRequestException('Trạm bếp không hợp lệ');
+    }
     await this.prisma.menuItem.update({
       where: { id },
       data: {

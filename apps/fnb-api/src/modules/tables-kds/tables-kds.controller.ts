@@ -183,9 +183,10 @@ export class TablesKdsController {
       mode: 'BY_ITEM' | 'BY_HEAD' | 'BY_AMOUNT';
       parts: number;
       lineIdsPerPart?: string[][];
+      amounts?: number[];
     },
   ) {
-    return this.tables.splitBill(user, orderId, body.mode, body.parts, body.lineIdsPerPart);
+    return this.tables.splitBill(user, orderId, body.mode, body.parts, body.lineIdsPerPart, body.amounts);
   }
 
   @Post('orders/:orderId/tips')

@@ -6,6 +6,7 @@ import { toNumber } from '../../common/money';
 import { addDays, businessDate, zonedParts } from '../../common/business-day';
 import { toCsv, toExcelXml } from '../../common/export-safe';
 import { EntitlementsService } from '../saas/entitlements.service';
+import { excludeSplitBillChildrenWhere, isSplitBillChild } from '../../common/revenue-scope';
 
 export const REVENUE_METHOD =
   'Doanh thu = tổng grandTotal của bill đã thanh toán (PAID hoặc đã hoàn) theo ngày thanh toán, trừ từng khoản hoàn theo ngày duyệt hoàn. Mỗi khoản hoàn chỉ trừ một lần. Bill VOIDED không tính. grandTotal đã gồm VAT và đã trừ giảm giá. Ngày theo timezone và giờ cắt ngày kinh doanh của chi nhánh.';
@@ -61,6 +62,7 @@ export class ReportsService {
       where: {
         tenantId: user.tenantId,
         ...this.branchFilter(user, query.branchId),
+        ...excludeSplitBillChildrenWhere,
         status: { in: ['PAID', 'REFUNDED', 'VOIDED'] },
         paidAt: {
           gte: new Date(`${windowFrom}T00:00:00.000Z`),
@@ -68,6 +70,21 @@ export class ReportsService {
         },
       },
       include: { payments: true, voids: true },
+    });
+    const splitChildPayments = await this.prisma.payment.findMany({
+      where: {
+        tenantId: user.tenantId,
+        order: {
+          ...this.branchFilter(user, query.branchId),
+          parentOrderId: { not: null },
+          splitShareAmount: { not: null },
+          status: 'PAID',
+          paidAt: {
+            gte: new Date(`${windowFrom}T00:00:00.000Z`),
+            lte: new Date(`${windowTo}T23:59:59.999Z`),
+          },
+        },
+      },
     });
     const refundRows = await this.prisma.orderVoidRefund.findMany({
       where: {
@@ -104,7 +121,9 @@ export class ReportsService {
       });
 
     const summarize = (rows: typeof orders, from: string, to: string) => {
-      const sold = rows.filter((o) => o.status === 'PAID' || o.status === 'REFUNDED');
+      const sold = rows.filter(
+        (o) => (o.status === 'PAID' || o.status === 'REFUNDED') && !isSplitBillChild(o),
+      );
       const revenue = sold.reduce((s, o) => s + toNumber(o.grandTotal), 0);
       const refunds = refundsIn(from, to).reduce((s, row) => s + toNumber(row.amount), 0);
       return {
@@ -119,19 +138,22 @@ export class ReportsService {
 
     const groupBy = query.groupBy || 'day';
     const buckets = new Map<string, { key: string; revenue: number; bills: number; vat: number; discount: number }>();
-    for (const order of current.filter((o) => o.status === 'PAID' || o.status === 'REFUNDED')) {
+    for (const order of current.filter(
+      (o) => (o.status === 'PAID' || o.status === 'REFUNDED') && !isSplitBillChild(o),
+    )) {
       const branch = branchMap.get(order.branchId)!;
       let key = businessDate(order.paidAt!, branch.timezone, branch.businessDayCutoff);
       if (groupBy === 'hour') key = `${key} ${String(zonedParts(order.paidAt!, branch.timezone).hour).padStart(2, '0')}:00`;
       if (groupBy === 'shift') key = order.shiftId;
       if (groupBy === 'branch') key = branch.name;
       if (groupBy === 'channel') {
-        for (const p of order.payments) {
-          const ck = p.method;
-          const prev = buckets.get(ck) ?? { key: ck, revenue: 0, bills: 0, vat: 0, discount: 0 };
-          prev.revenue += toNumber(p.amount);
-          prev.bills += 1;
-          buckets.set(ck, prev);
+        if (!order.isSplitHost) {
+          for (const p of order.payments) {
+            const ck = p.method;
+            const prev = buckets.get(ck) ?? { key: ck, revenue: 0, bills: 0, vat: 0, discount: 0 };
+            prev.revenue += toNumber(p.amount);
+            buckets.set(ck, prev);
+          }
         }
         continue;
       }
@@ -141,6 +163,14 @@ export class ReportsService {
       prev.vat += toNumber(order.taxTotal);
       prev.discount += toNumber(order.discountTotal);
       buckets.set(key, prev);
+    }
+    if (groupBy === 'channel') {
+      for (const p of splitChildPayments) {
+        const ck = p.method;
+        const prev = buckets.get(ck) ?? { key: ck, revenue: 0, bills: 0, vat: 0, discount: 0 };
+        prev.revenue += toNumber(p.amount);
+        buckets.set(ck, prev);
+      }
     }
 
     return {
@@ -162,6 +192,7 @@ export class ReportsService {
       where: {
         tenantId: user.tenantId,
         ...this.branchFilter(user, query.branchId),
+        ...excludeSplitBillChildrenWhere,
         status: 'PAID',
         paidAt: {
           gte: new Date(`${addDays(query.from, -1)}T00:00:00.000Z`),
@@ -462,32 +493,44 @@ export class ReportsService {
     });
     const byStation = new Map<
       string,
-      { station: string; count: number; avgPrepMin: number; latePct: number; remakes: number }
+      { station: string; count: number; avgPrepMin: number; late: number; remakes: number }
     >();
-    let late = 0;
+    const byItem = new Map<string, { itemName: string; count: number; late: number }>();
     for (const l of lines) {
       if (!l.acceptedAt || !l.doneAt) continue;
       const prepMin = (l.doneAt.getTime() - l.acceptedAt.getTime()) / 60_000;
       const sla = l.orderLine.slaMinutes ?? 15;
       const sent = l.orderLine.kitchenSentAt ?? l.acceptedAt;
       const totalMin = (l.doneAt.getTime() - sent.getTime()) / 60_000;
-      if (totalMin > sla) late++;
+      const isLate = totalMin > sla;
       const key = l.ticket.station.code;
       const cur = byStation.get(key) ?? {
         station: l.ticket.station.name,
         count: 0,
         avgPrepMin: 0,
-        latePct: 0,
+        late: 0,
         remakes: 0,
       };
       cur.count++;
       cur.avgPrepMin += prepMin;
+      if (isLate) cur.late++;
       byStation.set(key, cur);
+      const itemKey = l.orderLine.itemName;
+      const ic = byItem.get(itemKey) ?? { itemName: itemKey, count: 0, late: 0 };
+      ic.count++;
+      if (isLate) ic.late++;
+      byItem.set(itemKey, ic);
     }
     const stations = [...byStation.values()].map((s) => ({
-      ...s,
+      station: s.station,
+      count: s.count,
       avgPrepMin: s.count ? Math.round((s.avgPrepMin / s.count) * 10) / 10 : 0,
-      latePct: s.count ? Math.round((late / lines.length) * 1000) / 10 : 0,
+      latePct: s.count ? Math.round((s.late / s.count) * 1000) / 10 : 0,
+      remakes: s.remakes,
+    }));
+    const items = [...byItem.values()].map((i) => ({
+      ...i,
+      latePct: i.count ? Math.round((i.late / i.count) * 1000) / 10 : 0,
     }));
     const remakes = await this.prisma.orderLine.count({
       where: {
@@ -497,6 +540,6 @@ export class ReportsService {
         order: { tenantId: user.tenantId, ...branchWhere },
       },
     });
-    return { from: q.from, to: q.to, stations, remakeCount: remakes, sampleSize: lines.length };
+    return { from: q.from, to: q.to, stations, items, remakeCount: remakes, sampleSize: lines.length };
   }
 }

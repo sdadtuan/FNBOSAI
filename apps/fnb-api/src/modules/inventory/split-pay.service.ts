@@ -22,6 +22,7 @@ export class SplitPayService {
     child: { id: string; tenantId: string; parentOrderId: string | null; splitGroupId: string | null },
   ) {
     if (!child.parentOrderId || !child.splitGroupId) return;
+    await tx.$queryRaw`SELECT id FROM orders WHERE id = ${child.parentOrderId} AND tenant_id = ${child.tenantId} FOR UPDATE`;
     const siblings = await tx.order.findMany({
       where: {
         tenantId: child.tenantId,

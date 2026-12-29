@@ -25,9 +25,11 @@ export class KdsStreamTicketService {
   ) {}
 
   private secret() {
-    const s = this.config.get<string>('JWT_SECRET');
-    if (!s) throw new Error('JWT_SECRET required for stream tickets');
-    return s;
+    const dedicated = this.config.get<string>('KDS_STREAM_SECRET');
+    if (dedicated) return dedicated;
+    const jwt = this.config.get<string>('JWT_SECRET');
+    if (!jwt) throw new Error('JWT_SECRET required for stream tickets');
+    return createHmac('sha256', jwt).update('fnb-kds-stream-v1').digest('hex');
   }
 
   async issueKds(user: AuthUser, branchId: string, stationId: string) {
@@ -49,6 +51,10 @@ export class KdsStreamTicketService {
 
   async issuePos(user: AuthUser, branchId: string) {
     assertBranchAccess(user, branchId);
+    const branch = await this.prisma.branch.findFirst({
+      where: { id: branchId, tenantId: user.tenantId },
+    });
+    if (!branch) throw new ForbiddenException('Chi nhánh không thuộc tenant');
     return this.sign({
       tenantId: user.tenantId,
       branchId,
