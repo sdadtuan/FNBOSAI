@@ -48,6 +48,7 @@ type Ctx = {
   rng: () => number;
   flags: DemoFlags;
   stats: Record<string, number>;
+  defaultOptionIds: string[];
 };
 
 type DemoEmp = {
@@ -126,6 +127,14 @@ async function bootstrapTenant(ctx: Ctx) {
     },
   });
   bump(ctx.stats, 'branches', 2);
+
+  for (const branch of [b1, b2]) {
+    await prisma.branchSetting.create({ data: { tenantId: tenant.id, branchId: branch.id } });
+    await prisma.warehouse.create({
+      data: { tenantId: tenant.id, branchId: branch.id, name: `[DEMO] Kho ${branch.code}`, isDefault: true },
+    });
+    bump(ctx.stats, 'warehouses');
+  }
 
   await prisma.tenantSubscription.create({
     data: {
@@ -292,12 +301,16 @@ async function seedMenuAndStock(ctx: Ctx, tenantId: string, branchIds: string[],
   const topping = await prisma.optionGroup.create({
     data: { tenantId, name: '[DEMO] Topping', selectionType: 'MULTI', kind: 'TOPPING', minSelect: 0, maxSelect: 3 },
   });
-  for (const [name] of [['50%'], ['100%'], ['0%']]) {
-    await prisma.option.create({ data: { tenantId, optionGroupId: sugar.id, name: name[0], priceDelta: 0, sortOrder: 0 } });
+  for (const name of ['50%', '100%', '0%']) {
+    await prisma.option.create({ data: { tenantId, optionGroupId: sugar.id, name, priceDelta: 0, sortOrder: 0 } });
   }
   for (const name of ['Đá vừa', 'Ít đá', 'Không đá']) {
     await prisma.option.create({ data: { tenantId, optionGroupId: ice.id, name, priceDelta: 0, sortOrder: 0 } });
   }
+  const defaultSugarId = (await prisma.option.findFirstOrThrow({ where: { tenantId, optionGroupId: sugar.id, name: '100%' } }))
+    .id;
+  const defaultIceId = (await prisma.option.findFirstOrThrow({ where: { tenantId, optionGroupId: ice.id, name: 'Đá vừa' } })).id;
+  const defaultOptionIds = [defaultSugarId, defaultIceId];
   const pearl = await prisma.ingredient.create({
     data: { tenantId, sku: 'DEMO-TC', name: '[DEMO] Trân châu', baseUnit: 'G', minQty: 2000, groupName: 'NVL' },
   });
@@ -361,20 +374,22 @@ async function seedMenuAndStock(ctx: Ctx, tenantId: string, branchIds: string[],
       }
       const coffee = ingredients[0];
       const cup = ingredients[ingredients.length - 1];
-      await prisma.recipe.create({
-        data: {
-          tenantId,
-          menuItemId: item.id,
-          variantId: variant.id,
-          version: 1,
-          lines: {
-            create: [
-              { tenantId, ingredientId: coffee.id, qtyBase: 20 },
-              { tenantId, ingredientId: cup.id, qtyBase: 1 },
-            ],
+      const bomLines = [
+        { tenantId, ingredientId: coffee.id, qtyBase: 20 },
+        { tenantId, ingredientId: cup.id, qtyBase: 1 },
+      ];
+      const variants = await prisma.itemVariant.findMany({ where: { menuItemId: item.id } });
+      for (const v of variants) {
+        await prisma.recipe.create({
+          data: {
+            tenantId,
+            menuItemId: item.id,
+            variantId: v.id,
+            version: 1,
+            lines: { create: bomLines },
           },
-        },
-      });
+        });
+      }
       await prisma.recipe.create({
         data: {
           tenantId,
@@ -443,7 +458,24 @@ async function seedMenuAndStock(ctx: Ctx, tenantId: string, branchIds: string[],
     }
   }
 
-  return { itemRows };
+  return { itemRows, defaultOptionIds };
+}
+
+async function payOpenOrder(
+  ctx: Ctx,
+  user: ReturnType<typeof authUser>,
+  orderId: string,
+  occurredAt: Date,
+  method: 'CASH' | 'BANK_QR' | 'CARD' = 'CASH',
+) {
+  const order = await ctx.orders.get(user, orderId);
+  const grand = toNumber(order.grandTotal);
+  await ctx.orders.pay(user, orderId, {
+    idempotencyKey: randomUUID(),
+    occurredAt: occurredAt.toISOString(),
+    payments: [{ method, amount: grand, tendered: grand }],
+  });
+  bump(ctx.stats, 'orders_paid');
 }
 
 async function addLineAndPay(
@@ -455,15 +487,8 @@ async function addLineAndPay(
   occurredAt: Date,
   method: 'CASH' | 'BANK_QR' | 'CARD' = 'CASH',
 ) {
-  await ctx.orders.addLine(user, orderId, { menuItemId, variantId, optionIds: [], qty: 1 });
-  const order = await ctx.orders.get(user, orderId);
-  const grand = toNumber(order.grandTotal);
-  await ctx.orders.pay(user, orderId, {
-    idempotencyKey: randomUUID(),
-    occurredAt: occurredAt.toISOString(),
-    payments: [{ method, amount: grand, tendered: grand }],
-  });
-  bump(ctx.stats, 'orders_paid');
+  await ctx.orders.addLine(user, orderId, { menuItemId, variantId, optionIds: ctx.defaultOptionIds, qty: 1 });
+  await payOpenOrder(ctx, user, orderId, occurredAt, method);
 }
 
 async function simulateHistory(
@@ -516,7 +541,12 @@ async function simulateHistory(
           });
           const orderId = (opened as { id: string }).id;
           await ctx.prisma.order.update({ where: { id: orderId }, data: { createdAt: at } });
-          await ctx.orders.addLine(user, orderId, { menuItemId: item.id, variantId: item.variantId, optionIds: [], qty: 1 });
+          await ctx.orders.addLine(user, orderId, {
+            menuItemId: item.id,
+            variantId: item.variantId,
+            optionIds: ctx.defaultOptionIds,
+            qty: 1,
+          });
           if (splitLeft > 0 && ctx.rng() < 0.02) {
             await ctx.tables.sendKitchen(user, orderId, { idempotencyKey: randomUUID() });
             const split = await ctx.tables.splitBill(user, orderId, 'BY_HEAD', 2, undefined, undefined);
@@ -543,14 +573,31 @@ async function simulateHistory(
                 idempotencyKey: randomUUID(),
               });
               const srcId = (opened2 as { id: string }).id;
-              await ctx.orders.addLine(user, srcId, { menuItemId: item.id, variantId: item.variantId, optionIds: [], qty: 1 });
+              await ctx.orders.addLine(user, srcId, {
+                menuItemId: item.id,
+                variantId: item.variantId,
+                optionIds: ctx.defaultOptionIds,
+                qty: 1,
+              });
               await ctx.tables.mergeOrders(user, orderId, srcId);
               mergeLeft--;
               bump(ctx.stats, 'merges');
             }
           }
           await ctx.tables.sendKitchen(user, orderId, { idempotencyKey: randomUUID() });
-          await addLineAndPay(ctx, user, orderId, item.id, item.variantId, at, pickPay(ctx.rng));
+          if (ctx.rng() < 0.08) {
+            try {
+              await ctx.tables.recordTip(user, orderId, {
+                amount: 5000 + Math.floor(ctx.rng() * 15_000),
+                pool: 'SHARED',
+                note: '[DEMO] Tip',
+              });
+              bump(ctx.stats, 'tips');
+            } catch {
+              /* skip */
+            }
+          }
+          await payOpenOrder(ctx, user, orderId, at, pickPay(ctx.rng));
           if (ctx.rng() < 0.02) {
             try {
               await ctx.orders.voidOrRefund(user, orderId, {
@@ -562,14 +609,6 @@ async function simulateHistory(
             } catch {
               /* skip */
             }
-          }
-          if (ctx.rng() < 0.08) {
-            await ctx.tables.recordTip(user, orderId, {
-              amount: 5000 + Math.floor(ctx.rng() * 15_000),
-              pool: 'SHARED',
-              note: '[DEMO] Tip',
-            });
-            bump(ctx.stats, 'tips');
           }
         }
       }
@@ -620,7 +659,7 @@ async function seedToday(
       await ctx.orders.addLine(user, orderId, {
         menuItemId: item.id,
         variantId: item.variantId,
-        optionIds: [],
+        optionIds: ctx.defaultOptionIds,
         qty: 1 + Math.floor(ctx.rng() * 2),
       });
       await ctx.tables.sendKitchen(user, orderId, { idempotencyKey: randomUUID() });
@@ -826,6 +865,7 @@ async function main() {
     rng: mulberry32(RNG_SEED),
     flags,
     stats: {},
+    defaultOptionIds: [],
   };
 
   const existing = await ctx.prisma.tenant.findUnique({ where: { code: DEMO_CODE } });
@@ -844,7 +884,8 @@ async function main() {
 
   const { tenant, branches, employees, ownerUser } = await bootstrapTenant(ctx);
   const branchIds = branches.map((b) => b.id);
-  const { itemRows } = await seedMenuAndStock(ctx, tenant.id, branchIds, ownerUser);
+  const { itemRows, defaultOptionIds } = await seedMenuAndStock(ctx, tenant.id, branchIds, ownerUser);
+  ctx.defaultOptionIds = defaultOptionIds;
   const sampleItem = itemRows[5] ?? itemRows[0];
 
   await seedFinanceHrmAi(ctx, tenant.id, ownerUser, branches, employees, flags);
