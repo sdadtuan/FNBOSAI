@@ -34,6 +34,9 @@ import {
   zonedDate,
 } from './seed-demo-lib';
 
+process.env.SEED_MODE = '1';
+process.env.FNB_AI_MODE = 'mock';
+delete process.env.FNB_AI_API_KEY;
 process.env.PRINT_SIMULATOR ||= '1';
 process.env.PRINT_BRIDGE_TOKEN ||= 'demo-seed-print-bridge';
 if (!process.env.JWT_SECRET) process.env.JWT_SECRET = 'demo-seed-jwt-local-only';

@@ -16,6 +16,7 @@ export class OutboxWorker implements OnModuleInit, OnModuleDestroy {
   ) {}
 
   async onModuleInit() {
+    if (process.env.SEED_MODE === '1') return;
     await this.ensureLocalBridgeDevices();
     this.timer = setInterval(() => {
       void this.processPending();

@@ -6,7 +6,9 @@ import { toNumber } from '../src/common/money';
 
 export const DEMO_CODE = 'DEMO_FNB';
 export const RNG_SEED = 20261229;
-export const CREDS_PATH = '/Users/quoctuan/Documents/fnbosai-backups/demo-credentials-DEMO_FNB.txt';
+export const CREDS_PATH =
+  process.env.DEMO_CREDS_PATH?.trim() ||
+  '/Users/quoctuan/Documents/fnbosai-backups/demo-credentials-DEMO_FNB.txt';
 
 export type DemoFlags = {
   dryRun: boolean;
