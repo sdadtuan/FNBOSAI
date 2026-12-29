@@ -23,10 +23,13 @@ import {
   RNG_SEED,
   authUser,
   businessDaysBack,
+  backfillOrderSettlement,
+  backfillShiftClosed,
+  backfillStockDoc,
   deleteDemoTenant,
   mulberry32,
   parseArgs,
-  pickWeightedHour,
+  pickHistoryHour,
   validateRevenue,
   zonedDate,
 } from './seed-demo-lib';
@@ -89,7 +92,13 @@ async function bootstrapTenant(ctx: Ctx) {
   const { prisma } = ctx;
   const plan = await prisma.saasPlan.findFirstOrThrow({ where: { code: 'CHAIN' } });
   const tenant = await prisma.tenant.create({
-    data: { code: DEMO_CODE, name: 'Cà phê Demo PTT', status: 'ACTIVE', timezone: 'Asia/Ho_Chi_Minh' },
+    data: {
+      code: DEMO_CODE,
+      name: 'Cà phê Demo PTT',
+      status: 'ACTIVE',
+      timezone: 'Asia/Ho_Chi_Minh',
+      allowNegativeStock: false,
+    },
   });
   bump(ctx.stats, 'tenants');
 
@@ -276,6 +285,50 @@ async function bootstrapTenant(ctx: Ctx) {
   return { tenant, branches: [b1, b2], employees, ownerUser };
 }
 
+async function provisionAccountingPeriods(ctx: Ctx, tenantId: string, flags: DemoFlags) {
+  const months = [...new Set(businessDaysBack(flags.days).map((d) => d.slice(0, 7)))];
+  for (const period of months) {
+    await ctx.prisma.accountingPeriod.upsert({
+      where: { tenantId_period: { tenantId, period } },
+      update: { status: 'OPEN' },
+      create: { tenantId, period, status: 'OPEN' },
+    });
+  }
+}
+
+type DemoIngredient = { id: string; sku: string; baseUnit: string; minQty: unknown };
+
+function stockReceiptLines(ingredients: DemoIngredient[], scale: number) {
+  return ingredients.map((ing, i) => {
+    const base =
+      ing.sku === 'DEMO-NVL-01' ? 18_000 : ing.sku === 'DEMO-NVL-30' ? 1_200 : 4_000 + i * 120;
+    return {
+      ingredientId: ing.id,
+      qty: Math.round(base * scale),
+      unitName: ing.baseUnit,
+      unitCost: 800 + i * 50,
+    };
+  });
+}
+
+async function receiveStockAt(
+  ctx: Ctx,
+  user: ReturnType<typeof authUser>,
+  args: {
+    branchId: string;
+    supplierName: string;
+    supplierId: string;
+    docNo: string;
+    idempotencyKey: string;
+    lines: Array<{ ingredientId: string; qty: number; unitName: string; unitCost: number }>;
+  },
+  at: Date,
+) {
+  const doc = (await ctx.inventory.receive(user, args)) as { id: string };
+  await backfillStockDoc(ctx.prisma, user.tenantId, doc.id, at);
+  bump(ctx.stats, 'stock_receipts');
+}
+
 async function seedMenuAndStock(ctx: Ctx, tenantId: string, branchIds: string[], ownerUser: ReturnType<typeof authUser>) {
   const { prisma } = ctx;
   const categories = [
@@ -404,61 +457,20 @@ async function seedMenuAndStock(ctx: Ctx, tenantId: string, branchIds: string[],
     }
   }
 
-  const whOwner = ownerUser;
   const suppliers = await Promise.all([
     prisma.supplier.create({ data: { tenantId, name: '[DEMO] NCC Alpha', phone: '0901000001' } }),
     prisma.supplier.create({ data: { tenantId, name: '[DEMO] NCC Beta', phone: '0901000002' } }),
   ]);
   bump(ctx.stats, 'suppliers', 2);
 
-  for (const branchId of branchIds) {
-    const lines = ingredients.slice(0, 12).map((ing, i) => ({
-      ingredientId: ing.id,
-      qty: 50 + i * 5,
-      unitName: ing.baseUnit,
-      unitCost: 1000 + i * 100,
-    }));
-    await ctx.inventory.receive(whOwner, {
-      branchId,
-      supplierName: suppliers[0].name,
-      supplierId: suppliers[0].id,
-      docNo: `DEMO-OPEN-${branchId.slice(0, 4)}`,
-      idempotencyKey: `demo-open-${branchId}`,
-      lines,
-    });
-    bump(ctx.stats, 'stock_receipts');
-    for (let r = 1; r <= 2; r++) {
-      await ctx.inventory.receive(whOwner, {
-        branchId,
-        supplierName: suppliers[r % 2].name,
-        supplierId: suppliers[r % 2].id,
-        docNo: `DEMO-R${r}-${branchId.slice(0, 4)}`,
-        idempotencyKey: `demo-r${r}-${branchId}`,
-        lines: lines.slice(0, 5),
-      });
-      bump(ctx.stats, 'stock_receipts');
-    }
-  }
-
   const soldOutItems = itemRows.slice(0, 2);
   for (const branchId of branchIds) {
     for (const it of soldOutItems) {
-      await ctx.tables.markSoldOut(whOwner, it.id, branchId, '[DEMO] Hết hàng');
+      await ctx.tables.markSoldOut(ownerUser, it.id, branchId, '[DEMO] Hết hàng');
     }
   }
 
-  // Low stock on 3 ingredients
-  for (const ing of ingredients.slice(25, 28)) {
-    for (const branchId of branchIds) {
-      const wh = await prisma.warehouse.findFirstOrThrow({ where: { tenantId, branchId } });
-      await prisma.stockBalance.updateMany({
-        where: { tenantId, warehouseId: wh.id, ingredientId: ing.id },
-        data: { qtyBase: Number(ing.minQty) * 0.2 },
-      });
-    }
-  }
-
-  return { itemRows, defaultOptionIds };
+  return { itemRows, defaultOptionIds, ingredients, suppliers };
 }
 
 async function payOpenOrder(
@@ -475,6 +487,7 @@ async function payOpenOrder(
     occurredAt: occurredAt.toISOString(),
     payments: [{ method, amount: grand, tendered: grand }],
   });
+  await backfillOrderSettlement(ctx.prisma, user.tenantId, orderId, occurredAt);
   bump(ctx.stats, 'orders_paid');
 }
 
@@ -498,16 +511,53 @@ async function simulateHistory(
   employees: DemoEmp[],
   item: { id: string; variantId: string },
   flags: DemoFlags,
+  stockCtx: {
+    ownerUser: ReturnType<typeof authUser>;
+    ingredients: DemoIngredient[];
+    suppliers: { id: string; name: string }[];
+  },
 ) {
   const days = businessDaysBack(flags.days).slice(0, -1);
   let splitLeft = 2;
   let mergeLeft = 1;
 
-  for (const day of days) {
+  for (const [dayIdx, day] of days.entries()) {
     for (const branch of branches) {
       const cashier = employees.find((e) => e.roleCode === 'CASHIER' && e.branchIds.includes(branch.id))!;
       const manager = employees.find((e) => e.roleCode === 'BRANCH_MANAGER' && e.branchIds.includes(branch.id))!;
       const user = authUser(cashier, cashier.branchIds);
+      const whUser = stockCtx.ownerUser;
+
+      const receiptAt = zonedDate(day, 7, 15 + Math.floor(ctx.rng() * 30));
+      if (dayIdx === 0) {
+        await receiveStockAt(
+          ctx,
+          whUser,
+          {
+            branchId: branch.id,
+            supplierName: stockCtx.suppliers[0].name,
+            supplierId: stockCtx.suppliers[0].id,
+            docNo: `DEMO-OPEN-${branch.code}-${day}`,
+            idempotencyKey: `demo-open-${branch.id}-${day}`,
+            lines: stockReceiptLines(stockCtx.ingredients, 1.35),
+          },
+          receiptAt,
+        );
+      } else if (dayIdx % 3 === 0 || dayIdx % 4 === 0) {
+        await receiveStockAt(
+          ctx,
+          whUser,
+          {
+            branchId: branch.id,
+            supplierName: stockCtx.suppliers[dayIdx % 2].name,
+            supplierId: stockCtx.suppliers[dayIdx % 2].id,
+            docNo: `DEMO-R-${branch.code}-${day}`,
+            idempotencyKey: `demo-r-${branch.id}-${day}-${dayIdx}`,
+            lines: stockReceiptLines(stockCtx.ingredients, 0.35),
+          },
+          receiptAt,
+        );
+      }
 
       const openAt = zonedDate(day, 6, 30);
       const shift = await ctx.shifts.open(user, branch.id, 500_000);
@@ -516,7 +566,7 @@ async function simulateHistory(
 
       const orderCount = 40 + Math.floor(ctx.rng() * 51);
       for (let i = 0; i < orderCount; i++) {
-        const hour = pickWeightedHour(ctx.rng);
+        const hour = pickHistoryHour(ctx.rng);
         const minute = Math.floor(ctx.rng() * 60);
         const at = zonedDate(day, hour, minute);
         const prepaid = ctx.rng() < 0.5;
@@ -559,6 +609,7 @@ async function simulateHistory(
                 occurredAt: at.toISOString(),
                 payments: [{ method: pickPay(ctx.rng), amount: part.targetAmount, tendered: part.targetAmount }],
               });
+              await backfillOrderSettlement(ctx.prisma, tenantId, childId, at);
               bump(ctx.stats, 'orders_paid');
             }
             continue;
@@ -619,7 +670,7 @@ async function simulateHistory(
       const managerUser = authUser(manager, manager.branchIds);
       await ctx.shifts.close(managerUser, shift.id, [{ denomination: 1000, quantity: Math.max(0, Math.floor(counted / 1000)) }], 0, diffScenario ? manager.pin : undefined);
       const closedAt = zonedDate(day, 22, 0);
-      await ctx.prisma.shift.update({ where: { id: shift.id }, data: { closedAt, status: 'CLOSED' } });
+      await backfillShiftClosed(ctx.prisma, tenantId, shift.id, openAt, closedAt);
     }
     if (days.indexOf(day) % 3 === 0) console.log(`[demo-seed] history ${day}`);
   }
@@ -758,6 +809,105 @@ async function seedHrmSchedule(
   }
 }
 
+async function backfillDemoCashbook(ctx: Ctx, tenantId: string, flags: DemoFlags) {
+  const days = businessDaysBack(flags.days).slice(0, -1);
+  const entries = await ctx.prisma.cashbookEntry.findMany({ where: { tenantId }, orderBy: { createdAt: 'asc' } });
+  for (let i = 0; i < entries.length; i++) {
+    const day = days[i % Math.max(1, days.length)] ?? days[0];
+    const at = zonedDate(day, 9, 30);
+    await ctx.prisma.cashbookEntry.update({
+      where: { id: entries[i].id },
+      data: { occurredAt: at, createdAt: at, updatedAt: at },
+    });
+  }
+}
+
+async function finalizeDemoStock(
+  ctx: Ctx,
+  tenantId: string,
+  branchIds: string[],
+  ingredients: DemoIngredient[],
+  suppliers: { id: string; name: string }[],
+  ownerUser: ReturnType<typeof authUser>,
+) {
+  const today = businessDaysBack(1)[0];
+  const at = zonedDate(today, 8, 0);
+  for (const branchId of branchIds) {
+    const negatives = await ctx.prisma.stockBalance.findMany({
+      where: { tenantId, warehouse: { branchId }, qtyBase: { lt: 0 } },
+    });
+    if (negatives.length) {
+      const lines = negatives.map((b, i) => {
+        const ing = ingredients.find((x) => x.id === b.ingredientId)!;
+        return {
+          ingredientId: b.ingredientId,
+          qty: Math.ceil(Math.abs(Number(b.qtyBase)) * 1.25 + 50),
+          unitName: ing.baseUnit,
+          unitCost: 900 + i * 10,
+        };
+      });
+      await receiveStockAt(
+        ctx,
+        ownerUser,
+        {
+          branchId,
+          supplierName: suppliers[0].name,
+          supplierId: suppliers[0].id,
+          docNo: `DEMO-TOPUP-${branchId.slice(0, 4)}-${today}`,
+          idempotencyKey: `demo-topup-${branchId}-${today}`,
+          lines,
+        },
+        at,
+      );
+    }
+  }
+
+  const warnIngs = ingredients.slice(25, 28);
+  for (const branchId of branchIds) {
+    const wh = await ctx.prisma.warehouse.findFirstOrThrow({ where: { tenantId, branchId } });
+    for (const ing of warnIngs) {
+      const row = await ctx.prisma.stockBalance.findFirst({
+        where: { tenantId, warehouseId: wh.id, ingredientId: ing.id },
+      });
+      if (!row) continue;
+      const target = Number(ing.minQty) * 0.18;
+      if (Number(row.qtyBase) > target) {
+        await ctx.prisma.stockBalance.update({
+          where: { warehouseId_ingredientId: { warehouseId: wh.id, ingredientId: ing.id } },
+          data: { qtyBase: target },
+        });
+      }
+    }
+  }
+
+  const minQty = await ctx.prisma.stockBalance.aggregate({
+    where: { tenantId },
+    _min: { qtyBase: true },
+  });
+  ctx.stats.stock_min_balance = Number(minQty._min.qtyBase ?? 0);
+}
+
+async function auditDailyRevenue(ctx: Ctx, tenantId: string, flags: DemoFlags) {
+  const fromDay = businessDaysBack(flags.days)[0];
+  const toDay = businessDaysBack(flags.days).slice(-1)[0];
+  const rows = await ctx.prisma.$queryRaw<Array<{ d: Date; rev: string; cnt: string }>>`
+    SELECT (paid_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date AS d,
+           COALESCE(SUM(grand_total - refunded_total), 0) AS rev,
+           COUNT(*)::text AS cnt
+    FROM orders o
+    WHERE o.tenant_id = ${tenantId}
+      AND o.status IN ('PAID', 'REFUNDED')
+      AND (o.split_share_amount IS NULL OR o.parent_order_id IS NULL)
+      AND o.paid_at IS NOT NULL
+      AND (paid_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date >= ${fromDay}::date
+      AND (paid_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date <= ${toDay}::date
+    GROUP BY 1
+    ORDER BY 1`;
+  const daysWithRevenue = rows.filter((r) => Number(r.rev) > 0).length;
+  const total = rows.reduce((s, r) => s + Number(r.rev), 0);
+  return { daysWithRevenue, total, rows: rows.length };
+}
+
 async function seedFinanceHrmAi(
   ctx: Ctx,
   tenantId: string,
@@ -884,16 +1034,29 @@ async function main() {
 
   const { tenant, branches, employees, ownerUser } = await bootstrapTenant(ctx);
   const branchIds = branches.map((b) => b.id);
-  const { itemRows, defaultOptionIds } = await seedMenuAndStock(ctx, tenant.id, branchIds, ownerUser);
+  const { itemRows, defaultOptionIds, ingredients, suppliers } = await seedMenuAndStock(
+    ctx,
+    tenant.id,
+    branchIds,
+    ownerUser,
+  );
   ctx.defaultOptionIds = defaultOptionIds;
   const sampleItem = itemRows[5] ?? itemRows[0];
 
+  await provisionAccountingPeriods(ctx, tenant.id, flags);
   await seedFinanceHrmAi(ctx, tenant.id, ownerUser, branches, employees, flags);
-  await simulateHistory(ctx, tenant.id, branches, employees, sampleItem, flags);
+  await simulateHistory(ctx, tenant.id, branches, employees, sampleItem, flags, {
+    ownerUser,
+    ingredients,
+    suppliers,
+  });
   await seedToday(ctx, branches, employees, sampleItem);
+  await backfillDemoCashbook(ctx, tenant.id, flags);
+  await finalizeDemoStock(ctx, tenant.id, branchIds, ingredients, suppliers, ownerUser);
 
   const rev = await validateRevenue(ctx.prisma, tenant.id);
-  console.log(JSON.stringify({ stats: ctx.stats, revenueCheck: rev }, null, 2));
+  const daily = await auditDailyRevenue(ctx, tenant.id, flags);
+  console.log(JSON.stringify({ stats: ctx.stats, revenueCheck: rev, dailyRevenue: daily }, null, 2));
   await app.close();
 }
 

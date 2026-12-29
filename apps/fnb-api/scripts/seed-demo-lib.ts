@@ -187,3 +187,65 @@ export function pickWeightedHour(rng: () => number): number {
   ];
   return slots[Math.floor(rng() * slots.length)];
 }
+
+/** Giờ bán trong ca demo: 07:00–22:00 (Asia/Saigon), RNG cố định. */
+export function pickHistoryHour(rng: () => number): number {
+  return Math.min(22, Math.max(7, pickWeightedHour(rng)));
+}
+
+export async function backfillStockDoc(prisma: PrismaService, tenantId: string, docId: string, at: Date) {
+  const doc = await prisma.stockDoc.findFirst({ where: { id: docId, tenantId } });
+  if (!doc) return;
+  await prisma.$transaction(async (tx) => {
+    await tx.stockDoc.update({ where: { id: docId }, data: { createdAt: at, updatedAt: at, postedAt: at } });
+    await tx.stockLedger.updateMany({ where: { tenantId, stockDocId: docId }, data: { createdAt: at } });
+  });
+}
+
+export async function backfillOrderSettlement(prisma: PrismaService, tenantId: string, orderId: string, at: Date) {
+  const kitchenAt = new Date(at.getTime() - 4 * 60_000);
+  await prisma.$transaction(async (tx) => {
+    const order = await tx.order.findFirst({ where: { id: orderId, tenantId } });
+    if (!order) return;
+    await tx.order.update({
+      where: { id: orderId },
+      data: { createdAt: at, paidAt: at, updatedAt: at },
+    });
+    await tx.payment.updateMany({ where: { tenantId, orderId }, data: { paidAt: at } });
+    await tx.tip.updateMany({ where: { tenantId, orderId }, data: { createdAt: at } });
+    for (const v of await tx.orderVoidRefund.findMany({ where: { tenantId, orderId } })) {
+      const voidAt = new Date(at.getTime() + 2 * 60_000);
+      await tx.orderVoidRefund.update({ where: { id: v.id }, data: { approvedAt: voidAt } });
+    }
+    for (const doc of await tx.stockDoc.findMany({ where: { tenantId, refOrderId: orderId } })) {
+      await tx.stockDoc.update({ where: { id: doc.id }, data: { createdAt: at, updatedAt: at, postedAt: at } });
+      await tx.stockLedger.updateMany({ where: { tenantId, stockDocId: doc.id }, data: { createdAt: at } });
+    }
+    for (const batch of await tx.kitchenSendBatch.findMany({ where: { tenantId, orderId } })) {
+      await tx.kitchenSendBatch.update({ where: { id: batch.id }, data: { createdAt: kitchenAt } });
+    }
+    for (const ticket of await tx.kitchenTicket.findMany({ where: { tenantId, orderId } })) {
+      await tx.kitchenTicket.update({ where: { id: ticket.id }, data: { createdAt: kitchenAt } });
+    }
+    await tx.orderLine.updateMany({
+      where: { tenantId, orderId },
+      data: { kitchenSentAt: kitchenAt },
+    });
+  });
+}
+
+export async function backfillShiftClosed(
+  prisma: PrismaService,
+  tenantId: string,
+  shiftId: string,
+  openedAt: Date,
+  closedAt: Date,
+) {
+  await prisma.$transaction(async (tx) => {
+    await tx.shift.update({
+      where: { id: shiftId },
+      data: { openedAt, closedAt, status: 'CLOSED', updatedAt: closedAt },
+    });
+    await tx.cashMovement.updateMany({ where: { tenantId, shiftId }, data: { createdAt: closedAt } });
+  });
+}
