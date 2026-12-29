@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, clearSession, getToken, getUser, SessionUser, vnd } from '@/lib/api';
 import { DineInPos } from '@/components/DineInPos';
+import type { SaasMe } from '@/lib/entitlements';
 import {
   cacheMenu,
   enqueueBill,
@@ -121,6 +122,7 @@ export default function PosPage() {
   const [comboOpen, setComboOpen] = useState(false);
   const [voucherCode, setVoucherCode] = useState('');
   const [quote, setQuote] = useState<Order | null>(null);
+  const [saasReadOnly, setSaasReadOnly] = useState(false);
   const deviceId = typeof window !== 'undefined' ? getDeviceId() : 'ssr';
 
   const persistCart = useCallback(
@@ -177,6 +179,7 @@ export default function PosPage() {
         await syncQueue();
         const data = await api<Menu>(`/pos/branches/${branchId}/menu`);
         setMenu(data);
+        api<SaasMe>('/saas/me').then((me) => setSaasReadOnly(Boolean(me.readOnly))).catch(() => setSaasReadOnly(false));
         setCatId(data.categories[0]?.id ?? '');
         await cacheMenu(user.tenantId, branchId, deviceId, data);
         const savedDevice = localStorage.getItem(`fnb_device_${user.tenantCode}_${branchId}`);
@@ -591,7 +594,9 @@ export default function PosPage() {
         </div>
       )}
 
-      {tab === 'dine' && menu?.posServiceMode === 'POSTPAID' && branchId && <DineInPos branchId={branchId} />}
+      {tab === 'dine' && menu?.posServiceMode === 'POSTPAID' && branchId && (
+        <DineInPos branchId={branchId} readOnly={saasReadOnly} />
+      )}
 
       {tab === 'sell' && (
         <div className="grid gap-4" style={{ gridTemplateColumns: '1.4fr 0.8fr' }}>

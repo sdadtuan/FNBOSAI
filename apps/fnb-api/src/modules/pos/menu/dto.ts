@@ -133,6 +133,15 @@ export class UpdateMenuItemDto {
   @IsOptional()
   @IsBoolean()
   trackStock?: boolean;
+
+  @IsOptional()
+  @IsUUID()
+  stationId?: string | null;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  slaMinutes?: number | null;
 }
 
 export class CreateOptionGroupDto {

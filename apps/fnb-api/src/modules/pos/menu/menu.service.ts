@@ -198,6 +198,8 @@ export class MenuService {
         imageUrl: dto.imageUrl,
         isActive: dto.isActive,
         trackStock: dto.trackStock,
+        stationId: dto.stationId === undefined ? undefined : dto.stationId,
+        slaMinutes: dto.slaMinutes === undefined ? undefined : dto.slaMinutes,
       },
     });
     if (dto.variants) {

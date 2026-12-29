@@ -73,6 +73,51 @@ export class TablesKdsService {
     });
   }
 
+  async createStation(
+    user: AuthUser,
+    dto: { branchId: string; code: string; name: string; sortOrder?: number },
+  ) {
+    assertBranchAccess(user, dto.branchId);
+    return this.prisma.kitchenStation.create({
+      data: {
+        tenantId: user.tenantId,
+        branchId: dto.branchId,
+        code: dto.code.trim().toUpperCase(),
+        name: dto.name.trim(),
+        sortOrder: dto.sortOrder ?? 0,
+      },
+    });
+  }
+
+  async updateStation(
+    user: AuthUser,
+    stationId: string,
+    dto: { name?: string; sortOrder?: number; isActive?: boolean },
+  ) {
+    const station = await this.prisma.kitchenStation.findFirst({
+      where: { id: stationId, tenantId: user.tenantId },
+    });
+    if (!station) throw new NotFoundException('Không tìm thấy trạm');
+    assertBranchAccess(user, station.branchId);
+    return this.prisma.kitchenStation.update({
+      where: { id: stationId },
+      data: {
+        name: dto.name?.trim(),
+        sortOrder: dto.sortOrder,
+        isActive: dto.isActive,
+      },
+    });
+  }
+
+  async markOrderLineServed(user: AuthUser, orderLineId: string) {
+    const tl = await this.prisma.kitchenTicketLine.findFirst({
+      where: { tenantId: user.tenantId, orderLineId, status: 'DONE' },
+      orderBy: { id: 'desc' },
+    });
+    if (!tl) throw new BadRequestException('Món chưa ở trạng thái xong bếp');
+    return this.kdsServeLine(user, tl.id);
+  }
+
   async floorPlan(user: AuthUser, branchId: string) {
     assertBranchAccess(user, branchId);
     const [areas, tables, stations] = await Promise.all([

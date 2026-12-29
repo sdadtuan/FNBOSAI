@@ -35,6 +35,25 @@ export class TablesKdsController {
     return this.tables.listStations(user, branchId);
   }
 
+  @Post('stations')
+  @Roles('OWNER', 'CHAIN_MANAGER', 'BRANCH_MANAGER')
+  createStation(
+    @CurrentUser() user: AuthUser,
+    @Body() body: { branchId: string; code: string; name: string; sortOrder?: number },
+  ) {
+    return this.tables.createStation(user, body);
+  }
+
+  @Patch('stations/:stationId')
+  @Roles('OWNER', 'CHAIN_MANAGER', 'BRANCH_MANAGER')
+  updateStation(
+    @CurrentUser() user: AuthUser,
+    @Param('stationId') stationId: string,
+    @Body() body: { name?: string; sortOrder?: number; isActive?: boolean },
+  ) {
+    return this.tables.updateStation(user, stationId, body);
+  }
+
   @Post('tables')
   @Roles('OWNER', 'CHAIN_MANAGER', 'BRANCH_MANAGER')
   createTable(
@@ -201,6 +220,12 @@ export class TablesKdsController {
   @Roles(...POS_SELL_ROLES, 'BARISTA')
   served(@CurrentUser() user: AuthUser, @Param('ticketLineId') ticketLineId: string) {
     return this.tables.kdsServeLine(user, ticketLineId);
+  }
+
+  @Post('kds/order-lines/:orderLineId/served')
+  @Roles(...POS_SELL_ROLES)
+  servedByOrderLine(@CurrentUser() user: AuthUser, @Param('orderLineId') orderLineId: string) {
+    return this.tables.markOrderLineServed(user, orderLineId);
   }
 
   @Post('kds/menu-items/:menuItemId/sold-out')
