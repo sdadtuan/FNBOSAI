@@ -3,7 +3,7 @@ import { randomUUID } from 'crypto';
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import request from 'supertest';
-import { createApp, login, prismaOf, registerPosDevice } from './helpers';
+import { accountingPeriodFromDate, createApp, login, prismaOf, registerPosDevice } from './helpers';
 
 describe('Review Step 5 before pilot', () => {
   let app: INestApplication;
@@ -44,8 +44,10 @@ describe('Review Step 5 before pilot', () => {
     managerId = (await prisma.employee.findFirstOrThrow({ where: { email: 'qlcn@cafe-alpha.local' } })).id;
     sugarId = (await prisma.option.findFirstOrThrow({ where: { tenantId: alpha.id, name: '50%', optionGroup: { name: 'Mức đường' } } })).id;
     iceId = (await prisma.option.findFirstOrThrow({ where: { tenantId: alpha.id, name: 'Đá vừa', optionGroup: { name: 'Mức đá' } } })).id;
+    const branch = await prisma.branch.findFirstOrThrow({ where: { id: branchId } });
+    const currentPeriod = accountingPeriodFromDate(new Date(), branch.timezone, branch.businessDayCutoff);
     await prisma.accountingPeriod.updateMany({
-      where: { tenantId: alpha.id, period: '2026-07' },
+      where: { tenantId: alpha.id, period: { in: ['2026-07', currentPeriod] } },
       data: { status: 'OPEN' },
     });
   });
@@ -53,8 +55,10 @@ describe('Review Step 5 before pilot', () => {
   afterAll(async () => {
     const prisma = prismaOf(app);
     const alpha = await prisma.tenant.findUniqueOrThrow({ where: { code: 'CAFE_ALPHA' } });
+    const branch = await prisma.branch.findFirstOrThrow({ where: { id: branchId } });
+    const currentPeriod = accountingPeriodFromDate(new Date(), branch.timezone, branch.businessDayCutoff);
     await prisma.accountingPeriod.updateMany({
-      where: { tenantId: alpha.id, period: '2026-07' },
+      where: { tenantId: alpha.id, period: { in: ['2026-07', currentPeriod] } },
       data: { status: 'OPEN' },
     });
     await prisma.branch.update({
@@ -343,10 +347,12 @@ describe('Review Step 5 before pilot', () => {
         lines: [line()],
       })
       .expect(201);
+    const branch = await prisma.branch.findFirstOrThrow({ where: { id: branchId } });
+    const currentPeriod = accountingPeriodFromDate(new Date(), branch.timezone, branch.businessDayCutoff);
     await request(app.getHttpServer())
       .post('/api/finance/periods/lock')
       .set(auth(ownerToken))
-      .send({ period: '2026-12' })
+      .send({ period: currentPeriod })
       .expect(201);
     const payLocked = await request(app.getHttpServer())
       .post(`/api/pos/orders/${created.body.id}/pay`)
@@ -360,7 +366,7 @@ describe('Review Step 5 before pilot', () => {
     await request(app.getHttpServer())
       .post('/api/finance/periods/unlock')
       .set(auth(ownerToken))
-      .send({ period: '2026-12' })
+      .send({ period: currentPeriod })
       .expect(201);
 
     const paid = await paidOrder();

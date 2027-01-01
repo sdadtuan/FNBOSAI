@@ -4,7 +4,14 @@ import { randomUUID } from 'crypto';
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import request from 'supertest';
-import { createApp, login, prismaOf, registerPosDevice } from './helpers';
+import {
+  accountingPeriodFromDate,
+  createApp,
+  login,
+  previousAccountingPeriod,
+  prismaOf,
+  registerPosDevice,
+} from './helpers';
 
 describe('Review c1bf1c0 before pilot', () => {
   let app: INestApplication;
@@ -45,8 +52,13 @@ describe('Review c1bf1c0 before pilot', () => {
     sugarId = (await prisma.option.findFirstOrThrow({ where: { tenantId: alpha.id, name: '50%', optionGroup: { name: 'Mức đường' } } })).id;
     iceId = (await prisma.option.findFirstOrThrow({ where: { tenantId: alpha.id, name: 'Đá vừa', optionGroup: { name: 'Mức đá' } } })).id;
     device = await registerPosDevice(app, branchId, 'POS review c1bf1c0');
+    const branch = await prisma.branch.findFirstOrThrow({ where: { id: branchId } });
+    const currentPeriod = accountingPeriodFromDate(new Date(), branch.timezone, branch.businessDayCutoff);
     await prisma.accountingPeriod.updateMany({
-      where: { tenantId: alpha.id, period: { in: ['2026-07', '2026-11', '2026-12'] } },
+      where: {
+        tenantId: alpha.id,
+        period: { in: ['2026-07', '2026-11', '2026-12', currentPeriod, previousAccountingPeriod(currentPeriod)] },
+      },
       data: { status: 'OPEN' },
     });
   });
@@ -54,8 +66,13 @@ describe('Review c1bf1c0 before pilot', () => {
   afterAll(async () => {
     const prisma = prismaOf(app);
     const alpha = await prisma.tenant.findUniqueOrThrow({ where: { code: 'CAFE_ALPHA' } });
+    const branch = await prisma.branch.findFirstOrThrow({ where: { id: branchId } });
+    const currentPeriod = accountingPeriodFromDate(new Date(), branch.timezone, branch.businessDayCutoff);
     await prisma.accountingPeriod.updateMany({
-      where: { tenantId: alpha.id, period: { in: ['2026-07', '2026-11', '2026-12'] } },
+      where: {
+        tenantId: alpha.id,
+        period: { in: ['2026-07', '2026-11', '2026-12', currentPeriod, previousAccountingPeriod(currentPeriod)] },
+      },
       data: { status: 'OPEN' },
     });
     await prisma.employeeBranch.upsert({
@@ -256,10 +273,13 @@ describe('Review c1bf1c0 before pilot', () => {
 
   it('R3 locked-period offline bills are reviewed into the current period and do not block shift close', async () => {
     const prisma = prismaOf(app);
+    const branch = await prisma.branch.findFirstOrThrow({ where: { id: branchId } });
+    const currentPeriod = accountingPeriodFromDate(new Date(), branch.timezone, branch.businessDayCutoff);
+    const lockedPeriod = previousAccountingPeriod(currentPeriod);
     await request(app.getHttpServer())
       .post('/api/finance/periods/lock')
       .set(auth(ownerToken))
-      .send({ period: '2026-11' })
+      .send({ period: lockedPeriod })
       .expect(201);
     const shift = await openShift();
     const synced = await request(app.getHttpServer())
@@ -273,7 +293,7 @@ describe('Review c1bf1c0 before pilot', () => {
         lines: [line()],
         payments: [{ method: 'CASH', amount: 31000, tendered: 31000 }],
         clientGrandTotal: 31000,
-        occurredAt: '2026-11-15T03:00:00.000Z',
+        occurredAt: `${lockedPeriod}-15T03:00:00.000Z`,
       })
       .expect(201);
     expect(synced.body.pendingPeriodReview).toBe(true);
@@ -316,8 +336,7 @@ describe('Review c1bf1c0 before pilot', () => {
     expect(processed.body.status).toBe('PAID');
     expect(processed.body.pendingPeriodReview).toBe(false);
     const paidAt = new Date(processed.body.paidAt);
-    expect(paidAt.getUTCFullYear()).toBe(2026);
-    expect(paidAt.getUTCMonth()).toBe(11);
+    expect(accountingPeriodFromDate(paidAt, branch.timezone, branch.businessDayCutoff)).toBe(currentPeriod);
 
     const audit = await prisma.auditLog.findFirst({
       where: { entityId: synced.body.id, action: 'ORDER_PERIOD_REVIEW' },
@@ -327,7 +346,7 @@ describe('Review c1bf1c0 before pilot', () => {
     await request(app.getHttpServer())
       .post('/api/finance/periods/unlock')
       .set(auth(ownerToken))
-      .send({ period: '2026-11' })
+      .send({ period: lockedPeriod })
       .expect(201);
   });
 

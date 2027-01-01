@@ -1,7 +1,23 @@
 import { INestApplication, ValidationPipe } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { AppModule } from '../src/app.module';
+import { businessDate } from '../src/common/business-day';
 import { PrismaService } from '../src/prisma/prisma.service';
+
+/** Kỳ kế toán YYYY-MM theo timezone/cutoff chi nhánh (app dùng Asia/Ho_Chi_Minh, không UTC). */
+export function accountingPeriodFromDate(
+  date: Date,
+  timeZone = 'Asia/Ho_Chi_Minh',
+  cutoff = '00:00',
+) {
+  return businessDate(date, timeZone, cutoff).slice(0, 7);
+}
+
+export function previousAccountingPeriod(period: string) {
+  const [year, month] = period.split('-').map(Number);
+  if (month === 1) return `${year - 1}-12`;
+  return `${year}-${String(month - 1).padStart(2, '0')}`;
+}
 
 export async function createApp(): Promise<INestApplication> {
   if (!process.env.DATABASE_URL) {
