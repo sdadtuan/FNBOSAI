@@ -1,4 +1,5 @@
 /* eslint-disable no-console */
+process.env.SEED_MODE = '1';
 import 'reflect-metadata';
 import { NestFactory } from '@nestjs/core';
 import { randomBytes, randomUUID } from 'crypto';
@@ -34,7 +35,6 @@ import {
   zonedDate,
 } from './seed-demo-lib';
 
-process.env.SEED_MODE = '1';
 process.env.FNB_AI_MODE = 'mock';
 delete process.env.FNB_AI_API_KEY;
 process.env.PRINT_SIMULATOR ||= '1';

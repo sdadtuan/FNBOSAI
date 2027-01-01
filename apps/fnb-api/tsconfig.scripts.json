@@ -1,0 +1,17 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "module": "commonjs",
+    "target": "ES2022",
+    "emitDecoratorMetadata": true,
+    "experimentalDecorators": true,
+    "declaration": false,
+    "sourceMap": false,
+    "incremental": false,
+    "outDir": "./dist/scripts",
+    "rootDir": ".",
+    "noEmit": false
+  },
+  "include": ["scripts/seed-demo.ts", "scripts/seed-demo-lib.ts", "src/**/*"],
+  "exclude": ["node_modules", "test", "dist", "prisma"]
+}
